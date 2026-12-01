@@ -179,7 +179,8 @@ console.log(JSON.stringify({html: result, escaped: escapeHtml(payload)}));
             bot._rate_limits.clear()
             resp = asyncio.run(bot.handle_ntfy_post(request(headers={"Attach": "https://remote.social/file"})))
         self.assertEqual(resp.status, 200)
-        session.get.assert_called_once_with("https://remote.social/file", allow_redirects=False)
+        import yarl
+        session.get.assert_called_once_with(yarl.URL("https://remote.social/file"), allow_redirects=False)
 
     def test_former_dns_bypasses_and_shared_address_space_rejected(self):
         for host in ("remote.social", "test.example", "example.com", "a.test"):
@@ -273,8 +274,8 @@ class TestUpdateScriptDataOwnership(unittest.TestCase):
             shutil.copy2(ROOT / "update.sh", script)
             (directory / ".env.local").write_text("UPDATE_REF=v1.8.0\n")
             (directory / "data").mkdir()
-            stat = directory / "stat"
-            stat.write_text("#!/bin/bash\necho %s\n" % ("10001" if data_owner_ok else "0"))
+            stat = directory / "find"
+            stat.write_text("#!/bin/bash\n%s\n" % ("true" if data_owner_ok else "echo data/ntfy.db"))
             git = directory / "git"
             git.write_text('''#!/bin/bash
 printf 'git %s\\n' "$*" >> "$CALL_LOG"

@@ -431,7 +431,7 @@ def outbox_priority(priority_int: int | None) -> int:
     return PRIO_NORMAL
 
 
-def queue_notification(acc_id, dc_chat_id, msg_data, priority: int, topic: str, source=None):
+def queue_notification(acc_id, dc_chat_id, msg_data, priority: int, topic: str, source=None, admitted=False):
     """Queues one notification for one chat in the paced outbox; returns the send's Future.
     `source` is the publisher (see outbox.py): the queue serves publishers in turn."""
     def send():
@@ -442,7 +442,7 @@ def queue_notification(acc_id, dc_chat_id, msg_data, priority: int, topic: str, 
                 forget_chat_route(dc_chat_id)
             raise
     return dc_outbox.submit(send, priority=priority, label=f"{topic_tag(topic)} to chat {dc_chat_id}",
-                            source=source, topic=topic)
+                            source=source, topic=topic, admitted=admitted)
 
 
 # ---- which account and what kind of chat a subscriber is (cached: no RPC per subscriber per post) ----
@@ -516,6 +516,8 @@ def fan_out(topic, subscribers, title, message, priority_raw, tags_raw, click_ra
     sends, refused = [], 0
     if not subscribers or not dc_bot_instance or dc_accid is None:
         return sends, refused
+    if not dc_outbox.admit(len(subscribers), send_priority, source=source, topic=topic):
+        return sends, len(subscribers)
     routes, gone = resolve_chat_routes(subscribers)
     texts = {}  # the text only differs by is_private: format once per publication, not per subscriber
     viewtype = attachment_viewtype(file_path) if file_path else None
@@ -538,7 +540,7 @@ def fan_out(topic, subscribers, title, message, priority_raw, tags_raw, click_ra
                 msg_data.viewtype = viewtype
             if topic_sender:
                 msg_data.override_sender_name = f"#{topic}"
-            future = queue_notification(acc_id, chat_id, msg_data, send_priority, topic, source=source)
+            future = queue_notification(acc_id, chat_id, msg_data, send_priority, topic, source=source, admitted=True)
         except Exception as e:
             logger.error(f"Failed to queue {topic_tag(topic)} for chat {chat_id}: {e}")
             continue
@@ -960,6 +962,8 @@ async def fetch_attachment(url: str, name: str, ip_bucket: str, topic: str):
             raise AttachmentBlocked()
     if not _hit(f"attach:{ip_bucket}", ATTACH_PER_IP_PER_MIN):
         raise AttachmentLimited()
+    parsed = netguard.normalize_url(url)
+    request_url = parsed if parsed is not None else url  # the URL object aiohttp will use, host as checked
     sem = _download_slots()
     if sem.locked():
         raise AttachmentBusy()
@@ -970,7 +974,7 @@ async def fetch_attachment(url: str, name: str, ip_bucket: str, topic: str):
         file_path, file_obj = None, None
         try:
             async with netguard.guarded_session(allow_private) as session:
-                async with session.get(url, allow_redirects=False) as resp:
+                async with session.get(request_url, allow_redirects=False) as resp:
                     if resp.status != 200:
                         logger.warning(f"Attachment download refused: status {resp.status}")
                         return None
@@ -2981,7 +2985,7 @@ def _publish_from_chat(bot, accid, topic, message, sender_chat_id, title=""):
     title = clip_bytes(title, MAX_TITLE_BYTES)
     message = clip_message(message)
     subscribers = database.get_subscribers(topic)
-    source = f"chat:{accid}:{sender_chat_id}"
+    source = f"pub:{accid}:{sender_chat_id}"
     if not dc_outbox.admit(len(subscribers), PRIO_NORMAL, source=source, topic=topic):
         _dc_send_msg_with_stats(bot, accid, sender_chat_id, MsgData(text="Notification backlog full. Try again later."))
         return False

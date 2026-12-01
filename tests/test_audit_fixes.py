@@ -223,6 +223,12 @@ class TestAddressRules(unittest.TestCase):
             with self.subTest(public):
                 self.assertFalse(netguard.ip_blocked(public))
 
+    def test_unicode_and_odd_host_spellings_are_seen_as_what_aiohttp_connects_to(self):
+        for url in ("http://\u2460\u2461\u2466.0.0.1/", "http://127\u30020\u30020\u30021/", "http://\uff11\uff12\uff17.0.0.1/",
+                    "http://\u2460\u2466\u2461.\u2460\u2467.0.1:8061/", "http://[::7f00:1]/", "http://\uff1a/x"):
+            with self.subTest(url):
+                self.assertFalse(netguard.check_url_static(url)[0])
+
     def test_url_shapes(self):
         for url in ("http://172.18.0.1:8061/", "http://[::1]/", "http://localhost/", "http://localhost./",
                     "http://x.internal/", "http://x.local/", "ftp://example.com/", "file:///etc/passwd", "http:///x",
@@ -369,6 +375,19 @@ class TestAttachDownload(unittest.TestCase):
                 bot.remove_file_when_sent(path, [])
                 return data
         self.assertEqual(run(main()), b"INTERNAL SECRET")
+
+    def test_unicode_loopback_spelling_is_not_fetched(self):
+        async def main():
+            async with AttachServer() as server:
+                with patch("bot._allow_private_networks", return_value=False):
+                    try:
+                        path = await bot.fetch_attachment(f"http://\u2460\u2461\u2466.0.0.1:{server.port}/secret", "f", "203.0.113.5", "t")
+                    except bot.AttachmentBlocked:
+                        path = None
+                return path, server.hits
+        path, hits = run(main())
+        self.assertIsNone(path)
+        self.assertEqual(hits, [])
 
     def test_redirect_is_not_followed(self):
         async def main():
@@ -555,10 +574,34 @@ class TestOutboxFairness(unittest.TestCase):
             futures = [ob.submit(lambda: None, priority=PRIO_NORMAL, source="x", topic=f"t{i % 2}") for i in range(7)]
             self.assertEqual([isinstance(f.exception(), OutboxFull) for f in futures if f.done()], [True, True])
             self.assertFalse(ob.submit(lambda: None, priority=PRIO_NORMAL, source="other", topic="t9").done())
-            self.assertFalse(ob.admit(6, PRIO_NORMAL, source="y", topic="t7") is False and False)
-            self.assertFalse(ob.admit(6, PRIO_NORMAL, source="y"))
+            self.assertFalse(ob.admit(6, PRIO_NORMAL, source="x"))   # x has jobs waiting: its cap applies
             self.assertTrue(ob.admit(5, PRIO_NORMAL, source="y"))
-            self.assertFalse(ob.admit(9, PRIO_NORMAL, source="z", topic="t8"))
+            self.assertFalse(ob.admit(9, PRIO_NORMAL, source="z", topic="t0"))  # t0 has jobs waiting
+
+    def test_a_big_batch_is_taken_when_nothing_of_that_publisher_or_topic_waits(self):
+        for n in (150, 300):
+            ob = queued()
+            with patch("outbox.MAX_QUEUED", 1000):
+                self.assertTrue(ob.admit(n, PRIO_NORMAL, source="ip:1", topic="big"), n)
+                self.assertTrue(ob.admit(n, PRIO_LOW, source="ip:1", topic="big"), n)
+                for i in range(n):
+                    self.assertFalse(ob.submit(lambda: None, priority=PRIO_NORMAL, source="ip:1", topic="big",
+                                               admitted=True).done() and False)
+                self.assertFalse(ob.admit(1, PRIO_NORMAL, source="ip:1", topic="big"))  # now the backlog cap applies
+
+    def test_big_topic_can_be_published_over_http(self):
+        with loadgate.Dataset(bot, database, big=300, subscriptions=300) as data:
+            ob = Outbox()
+            ob._thread = object()
+            with patch.object(bot, "dc_outbox", ob), patch.object(bot, "OUTBOX_MAX_QUEUED", 1000), patch("outbox.MAX_QUEUED", 1000):
+                self.assertEqual(run(data.post()).status, 200)
+                self.assertEqual(ob.waiting_total(), 300)
+
+    def test_a_users_publication_does_not_block_their_own_replies(self):
+        ob = queued()
+        for i in range(30):
+            ob.submit(lambda: None, priority=PRIO_NORMAL, source="pub:1:5", topic="t", admitted=True)
+        self.assertFalse(ob.submit(lambda: None, priority=PRIO_REPLY, source="chat:1:5").done())
 
     def test_counters_return_to_zero_after_drain_merge_and_expiry(self):
         ob = queued()

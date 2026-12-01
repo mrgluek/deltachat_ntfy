@@ -106,28 +106,35 @@ class Outbox:
     def _class_cap(self, priority):
         return {PRIO_URGENT: 100, PRIO_REPLY: 100, PRIO_NORMAL: 250, PRIO_LOW: 100}.get(priority)
 
-    def _refusal(self, n, priority, source, topic):
-        """Why n more jobs do not fit right now, or None. Call with the lock held."""
+    def _refusal(self, n, priority, source, topic, batch=False):
+        """Why n more jobs do not fit right now, or None. Call with the lock held.
+
+        A batch (all subscribers of one publication) larger than a per-publisher, per-topic or class cap
+        is still taken when nothing of that publisher, topic or class is waiting: the caps stop a
+        backlog from growing, they must not make a big topic unpublishable."""
+        def over(count, cap):
+            return count + n > cap and (count > 0 or not batch)
         class_cap = self._class_cap(priority)
-        if priority in (PRIO_NORMAL, PRIO_LOW) and self._n_total + n > MAX_QUEUED:
+        if priority in (PRIO_NORMAL, PRIO_LOW) and self._n_total + n > MAX_QUEUED and (self._n_total > 0 or not batch):
             return "backlog"
-        if class_cap is not None and self._n_prio.get(priority, 0) + n > class_cap:
+        if class_cap is not None and over(self._n_prio.get(priority, 0), class_cap):
             return "class"
-        if source is not None and self._n_source.get(source, 0) + n > (10 if priority == PRIO_REPLY else MAX_PER_SOURCE):
+        if source is not None and over(self._n_source.get(source, 0), 10 if priority == PRIO_REPLY else MAX_PER_SOURCE):
             return "source"
-        if topic is not None and self._n_topic.get(topic, 0) + n > MAX_PER_TOPIC:
+        if topic is not None and over(self._n_topic.get(topic, 0), MAX_PER_TOPIC):
             return "topic"
         return None
 
     def admit(self, n: int, priority: int = PRIO_NORMAL, source=None, topic=None) -> bool:
-        """True if n more jobs would be accepted now (not a reservation)."""
+        """True if a batch of n jobs would be accepted now (not a reservation). The jobs are then
+        submitted with admitted=True, which skips the caps for them."""
         if self._thread is None:
             return True
         with self._cond:
-            return self._refusal(n, priority, source, topic) is None
+            return self._refusal(n, priority, source, topic, batch=True) is None
 
     def submit(self, fn, priority: int = PRIO_REPLY, key=None, expires_in: float | None = None,
-               label: str = "", source=None, topic=None) -> concurrent.futures.Future:
+               label: str = "", source=None, topic=None, admitted: bool = False) -> concurrent.futures.Future:
         """Queue fn() (a blocking send returning e.g. a msg_id); returns a Future with its result.
         A job the limits refuse gets a Future that already holds OutboxFull."""
         now = self.clock()
@@ -150,7 +157,7 @@ class Outbox:
                     job.future = old.future
                     self._push(job)
                 return old.future
-            if self._refusal(1, priority, source, topic) is not None:
+            if not admitted and self._refusal(1, priority, source, topic) is not None:
                 future = concurrent.futures.Future()
                 future.set_exception(OutboxFull("Notification backlog full"))
                 self.stats["rejected"] += 1

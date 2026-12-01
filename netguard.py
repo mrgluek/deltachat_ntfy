@@ -13,6 +13,7 @@ import socket
 import urllib.parse
 
 import aiohttp
+import yarl
 from aiohttp.abc import AbstractResolver
 from aiohttp.resolver import ThreadedResolver
 
@@ -23,6 +24,7 @@ BLOCKED_NETWORKS = tuple(ipaddress.ip_network(n) for n in (
     "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
     "172.16.0.0/12",  # includes every Docker bridge network (172.17.0.0/16 and up)
     "192.0.0.0/24", "192.168.0.0/16", "198.18.0.0/15", "224.0.0.0/4", "240.0.0.0/4",
+    "::/96",  # IPv4-compatible (deprecated) and ::1
     "::/128", "::1/128", "fc00::/7", "fe80::/10", "ff00::/8",
 ))
 _EMBEDDED_V4 = (
@@ -67,21 +69,31 @@ def ip_blocked(value) -> bool:
 BLOCKED_HOST_SUFFIXES = (".local", ".internal", ".lan", ".home.arpa", ".localhost")
 
 
+def normalize_url(url: str):
+    """The URL exactly as aiohttp will use it (yarl: IDNA-normalised host, so a host written with
+    other Unicode digits or dots such as 127。0。0。1 is seen as the IP address it really is), or None."""
+    try:
+        parsed = yarl.URL(url)
+        if parsed.host is None or not parsed.is_absolute():
+            return None
+        return parsed
+    except (ValueError, UnicodeError):
+        return None
+
+
 def check_url_static(url: str) -> tuple[bool, str]:
-    """Checks that need no DNS: scheme, host name shape, a literal IP in the URL."""
+    """Checks that need no DNS: scheme, host name shape, a literal IP in the URL. The host is read the
+    way aiohttp reads it (see normalize_url), not with urllib, so both agree on what is connected to."""
     if not url or not isinstance(url, str):
         return False, "Empty or invalid URL"
-    try:
-        parsed = urllib.parse.urlparse(url)
-        hostname = parsed.hostname
-        parsed.port  # raises ValueError for a bad port
-    except ValueError as e:
-        return False, f"URL parse error: {e}"
-    if (parsed.scheme or "").lower() not in ("http", "https"):
+    parsed = normalize_url(url)
+    if parsed is None:
+        return False, "Invalid URL"
+    if parsed.scheme not in ("http", "https"):
         return False, f"Unsupported scheme: '{parsed.scheme}'"
-    if not hostname:
-        return False, "Missing hostname in URL"
-    hostname = hostname.lower().rstrip(".")
+    hostname = parsed.host.lower().rstrip(".")
+    if not hostname.isascii():
+        return False, "Host name is not plain ASCII"
     if hostname in ("localhost", "localhost.localdomain") or hostname.endswith(BLOCKED_HOST_SUFFIXES):
         return False, f"Access to local hostname '{hostname}' is forbidden"
     try:
