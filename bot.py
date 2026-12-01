@@ -13,6 +13,7 @@ import tempfile
 import urllib.parse
 import html
 from html import escape as html_escape
+import hashlib
 import hmac
 import re
 import secrets
@@ -28,8 +29,10 @@ from deltabot_cli import BotCli
 
 import database
 import dc_fingerprint
+import netguard
 import transports_view
-from outbox import outbox as dc_outbox, PRIO_URGENT, PRIO_REPLY, PRIO_NORMAL, PRIO_LOW, MAX_QUEUED as OUTBOX_MAX_QUEUED
+from outbox import (outbox as dc_outbox, OutboxFull, PRIO_URGENT, PRIO_REPLY, PRIO_NORMAL, PRIO_LOW,
+                    MAX_QUEUED as OUTBOX_MAX_QUEUED)
 
 try:
     import qrcode
@@ -42,7 +45,7 @@ import collections
 # Initialize logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger("ntfy_bot")
-VERSION = "1.7.2"
+VERSION = "1.8.0"
 # Attachments over 64 KB are not downloaded automatically. Not 1 byte: the core then also defers
 # every plain text message (commands, links) to a one-by-one "download later", which delays replies.
 DOWNLOAD_LIMIT = 65536
@@ -59,15 +62,50 @@ def clear_index_cache():
 dc_bot_instance = None
 dc_accid = None
 
-# Security settings
+# Security settings. An empty value (docker compose passes unset variables through as "") means the default.
+def _env_int(name, default):
+    try:
+        return int(os.getenv(name) or default)
+    except ValueError:
+        return default
+
+
 AUTH_TOKEN = os.getenv("AUTH_TOKEN")
 RATE_LIMIT_WINDOW = 60 # seconds
-RATE_LIMIT_MAX = int(os.getenv("RATE_LIMIT_MAX", "30")) # messages per minute per IP
-TOPIC_RATE_MAX = int(os.getenv("TOPIC_RATE_MAX", "60"))
-CHANNELS_MAX_PER_USER = int(os.getenv("CHANNELS_MAX_PER_USER", "10"))  # admin: unlimited
+RATE_LIMIT_MAX = _env_int("RATE_LIMIT_MAX", 30) # messages per minute per IP
+TOPIC_RATE_MAX = _env_int("TOPIC_RATE_MAX", 60)
+CHANNELS_MAX_PER_USER = _env_int("CHANNELS_MAX_PER_USER", 10)  # admin: unlimited
+CHANNELS_MAX_TOTAL = _env_int("CHANNELS_MAX_TOTAL", 500)  # all owners together; admin: unlimited
 NEWCHANNEL_RATE_MAX = 3  # /newchannel attempts per user per minute
+NEWCHANNEL_RATE_GLOBAL = _env_int("NEWCHANNEL_RATE_GLOBAL", 10)  # per minute, all users together
+COMMAND_RATE_MAX = _env_int("COMMAND_RATE_MAX", 10)  # commands per Delta Chat user per minute, then silence
+CHAT_ACTION_RATE_MAX = 20  # replies that publish and link subscriptions, per user per minute
 CHANNEL_NAME_MAX = 64
 URGENT_PER_TOPIC_PER_MIN = 5
+URGENT_PER_IP_PER_MIN = _env_int("URGENT_PER_IP_PER_MIN", 10)
+
+# Size limits for what a publisher can make the bot store, show and send (ntfy uses 4,096 for the text)
+MAX_MESSAGE_BYTES = _env_int("MAX_MESSAGE_BYTES", 4096)
+MAX_BODY_BYTES = 64 * 1024  # a text POST above this is refused outright (413)
+MAX_TITLE_BYTES = 250
+MAX_TAGS_BYTES = 250
+MAX_CLICK_BYTES = 2048
+MAX_URL_BYTES = 2048
+MAX_FILENAME_BYTES = 120
+BODY_READ_TIMEOUT = 30  # seconds for a client to send its body
+
+# Attachments: uploads (the body is the file) and downloads (`Attach: <url>`)
+MAX_UPLOAD_BYTES = _env_int("MAX_UPLOAD_BYTES", 5 * 1024 * 1024)
+MAX_ATTACHMENT_BYTES = _env_int("ATTACH_URL_MAX_BYTES", 5 * 1024 * 1024)  # one downloaded file
+ATTACH_URL_ENABLED = (os.getenv("ATTACH_URL_ENABLED") or "1").lower() not in ("0", "false", "no")
+ATTACH_PER_IP_PER_MIN = _env_int("ATTACH_PER_IP_PER_MIN", 5)  # downloads per client IP
+ATTACH_CONCURRENCY = _env_int("ATTACH_CONCURRENCY", 3)  # downloads at once; more get 503
+# Bytes a publisher may put into the core's blob directory (where files stay for 24 h after sending)
+ATTACH_BYTES_PER_IP_HOUR = _env_int("ATTACH_BYTES_PER_IP_HOUR", 30 * 1024 * 1024)
+ATTACH_BYTES_PER_TOPIC_HOUR = _env_int("ATTACH_BYTES_PER_TOPIC_HOUR", 50 * 1024 * 1024)
+ATTACH_BYTES_PER_HOUR = _env_int("ATTACH_BYTES_PER_HOUR", 150 * 1024 * 1024)  # all publishers
+MAX_IMAGE_PIXELS = _env_int("MAX_IMAGE_PIXELS", 25_000_000)  # more is sent as a plain file
+BLOB_DIR_WARN_MB = _env_int("BLOB_DIR_WARN_MB", 1024)
 TEMP_ATTACH_BUDGET = 200 * 1024 * 1024
 _temp_attach_used = 0
 _temp_attach_sizes = {}
@@ -75,6 +113,22 @@ _temp_attach_lock = threading.Lock()
 
 
 class AttachmentBudgetFull(Exception):
+    pass
+
+
+class AttachmentLimited(Exception):
+    """A per-publisher or global attachment limit is used up (HTTP 429)."""
+
+
+class AttachmentBusy(Exception):
+    """All download slots are in use (HTTP 503)."""
+
+
+class AttachmentBlocked(Exception):
+    """The attachment URL points at a non-public target (the URL is then not forwarded either)."""
+
+
+class BodyTooLarge(Exception):
     pass
 
 
@@ -98,22 +152,45 @@ def backlog_status():
             f"Temp attachments: {_temp_attach_used}/{TEMP_ATTACH_BUDGET} bytes")
 
 
-MAX_ATTACHMENT_BYTES = 15 * 1024 * 1024 # 15 MB max attachment file size
 _rate_limit_lock = threading.Lock()
 _rate_limits = collections.OrderedDict()
 MAX_RATE_KEYS = 50000
 _rate_calls = 0
 _rate_last_sweep = 0.0
-TRUSTED_PROXIES = tuple(ipaddress.ip_network(value.strip()) for value in os.getenv(
-    "TRUSTED_PROXIES", "127.0.0.0/8,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
-).split(",") if value.strip())
+_DEFAULT_TRUSTED_PROXIES = "127.0.0.0/8,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+TRUSTED_PROXIES = tuple(ipaddress.ip_network(value.strip(), strict=False) for value in (
+    os.getenv("TRUSTED_PROXIES") or _DEFAULT_TRUSTED_PROXIES).split(",") if value.strip())
 listeners = {} # Pub/Sub for JSON streams
 STREAM_QUEUE_MAX = 100
-MAX_STREAMS_PER_IP = int(os.getenv("MAX_STREAMS_PER_IP", "10"))
-MAX_STREAMS_TOTAL = int(os.getenv("MAX_STREAMS_TOTAL", "500"))
+MAX_STREAMS_PER_IP = _env_int("MAX_STREAMS_PER_IP", 10)
+MAX_STREAMS_TOTAL = _env_int("MAX_STREAMS_TOTAL", 500)
 _stream_lock = threading.Lock()
 _stream_counts = {}
 _stream_total = 0
+
+
+def topic_tag(topic) -> str:
+    """Short stable tag for a topic in logs. Topic names are publish and read passwords (channels),
+    so they are not written to the log; the tag still lets one topic be followed."""
+    return "t:" + hashlib.sha256(str(topic).encode("utf-8", "replace")).hexdigest()[:8]
+
+
+_log_throttle = {}
+
+
+def log_throttled(level, key, message, *args, every=60):
+    """Logs `message` at most once per `every` seconds per key, with the number of repeats skipped."""
+    now = time.monotonic()
+    with _rate_limit_lock:
+        last, skipped = _log_throttle.get(key, (None, 0))
+        if last is not None and now - last < every:
+            _log_throttle[key] = (last, skipped + 1)
+            return
+        _log_throttle[key] = (now, 0)
+        if len(_log_throttle) > 1000:
+            _log_throttle.clear()
+    suffix = f" ({skipped} similar lines skipped)" if skipped else ""
+    logger.log(level, message + suffix, *args)
 
 
 class Stream:
@@ -134,9 +211,11 @@ def _offer(stream, payload):
 web_server_loop = None
 
 def is_safe_url(url: str, allow_private: bool | None = None) -> tuple[bool, str]:
-    """Validate that a URL is safe to fetch and does not target private or internal resources (SSRF protection).
-    Returns (is_safe, error_reason).
-    """
+    """Pre-check of a URL (scheme, name, literal and resolved addresses). Returns (is_safe, error_reason).
+
+    This is only an early, friendly refusal: the download itself does not rely on it, because a second
+    lookup could answer differently. The connection is made through netguard.GuardedResolver, which
+    checks the very addresses it connects to."""
     if not url or not isinstance(url, str):
         return False, "Empty or invalid URL"
 
@@ -173,9 +252,7 @@ def is_safe_url(url: str, allow_private: bool | None = None) -> tuple[bool, str]
         # If hostname is an explicit IP address
         try:
             ip_obj = ipaddress.ip_address(hostname)
-            if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped:
-                ip_obj = ip_obj.ipv4_mapped
-            if not ip_obj.is_global or ip_obj.is_multicast:
+            if netguard.ip_blocked(ip_obj):
                 return False, f"Target IP {hostname} is in a reserved or private range"
             return True, "OK"
         except ValueError:
@@ -200,10 +277,7 @@ def is_safe_url(url: str, allow_private: bool | None = None) -> tuple[bool, str]
             except ValueError:
                 return False, f"Invalid resolved IP address: {ip_str}"
 
-            if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped:
-                ip_obj = ip_obj.ipv4_mapped
-
-            if not ip_obj.is_global or ip_obj.is_multicast:
+            if netguard.ip_blocked(ip_obj):
                 return False, f"Target {hostname} resolved to reserved/private IP {ip_str}"
 
     return True, "OK"
@@ -218,18 +292,38 @@ def push_to_listeners(topic, msg_payload):
             except RuntimeError:
                 logger.debug("Stream loop closed")
 
+_warned_no_forwarded = set()
+
+
 def get_client_ip(request):
-    """Trust forwarded addresses only across the configured proxy chain."""
+    """The client address. X-Forwarded-For (or X-Real-IP) is read only when the TCP peer is a trusted
+    proxy (TRUSTED_PROXIES), and then from the right: the first address that is not a trusted proxy is
+    the client, so entries a client put at the front of the header are never used."""
     remote = request.remote
     try:
         peer = ipaddress.ip_address(remote)
-        if not any(peer in network for network in TRUSTED_PROXIES):
-            return remote
+    except (ValueError, TypeError):
+        return remote
+    if not any(peer in network for network in TRUSTED_PROXIES):
+        return remote
+    try:
         forwarded = request.headers.get("X-Forwarded-For", "")
-        addresses = [ipaddress.ip_address(value.strip()) for value in forwarded.split(",")]
-        for address in reversed(addresses):
-            if not any(address in network for network in TRUSTED_PROXIES):
-                return str(address)
+        if forwarded.strip():
+            addresses = [ipaddress.ip_address(value.strip()) for value in forwarded.split(",")]
+            for address in reversed(addresses):
+                if not any(address in network for network in TRUSTED_PROXIES):
+                    return str(address)
+        else:
+            real_ip = request.headers.get("X-Real-IP", "").strip()
+            if real_ip:
+                address = ipaddress.ip_address(real_ip)
+                if not any(address in network for network in TRUSTED_PROXIES):
+                    return str(address)
+            elif remote not in _warned_no_forwarded:
+                if len(_warned_no_forwarded) < 100:
+                    _warned_no_forwarded.add(remote)
+                logger.warning("Trusted proxy %s sent no X-Forwarded-For: all its clients share one rate-limit "
+                               "bucket. Make the proxy set X-Forwarded-For to the client address.", remote)
     except (ValueError, TypeError):
         pass
     return remote
@@ -337,22 +431,191 @@ def outbox_priority(priority_int: int | None) -> int:
     return PRIO_NORMAL
 
 
-def queue_notification(acc_id, dc_chat_id, msg_data, priority: int, topic: str):
-    """Queues one notification for one chat in the paced outbox; returns the send's Future."""
-    return dc_outbox.submit(lambda: dc_bot_instance.rpc.send_msg(acc_id, dc_chat_id, msg_data),
-                            priority=priority, label=f"#{topic} to chat {dc_chat_id}")
+def queue_notification(acc_id, dc_chat_id, msg_data, priority: int, topic: str, source=None):
+    """Queues one notification for one chat in the paced outbox; returns the send's Future.
+    `source` is the publisher (see outbox.py): the queue serves publishers in turn."""
+    def send():
+        try:
+            return dc_bot_instance.rpc.send_msg(acc_id, dc_chat_id, msg_data)
+        except Exception as e:
+            if _chat_gone(e):
+                forget_chat_route(dc_chat_id)
+            raise
+    return dc_outbox.submit(send, priority=priority, label=f"{topic_tag(topic)} to chat {dc_chat_id}",
+                            source=source, topic=topic)
+
+
+# ---- which account and what kind of chat a subscriber is (cached: no RPC per subscriber per post) ----
+
+ROUTE_TTL = 6 * 3600     # a chat's account and kind do not change
+ROUTE_GONE_TTL = 600     # a chat that no account knows is looked up again after this
+ROUTE_CACHE_MAX = 20000
+_route_cache = collections.OrderedDict()  # chat id -> (expires, (acc_id, is_private, topic_sender) or None)
+_route_lock = threading.Lock()
+
+
+def forget_chat_route(chat_id=None):
+    """Drops one chat from the route cache (it is gone, or its subscription changed), or all of it."""
+    with _route_lock:
+        if chat_id is None:
+            _route_cache.clear()
+        else:
+            _route_cache.pop(chat_id, None)
+
+
+def resolve_chat_routes(chat_ids):
+    """(routes, gone): routes maps a chat id to (account id, is_private, topic_sender) for every chat
+    some account knows; gone lists the chats every account reported as missing (fresh lookups only).
+
+    Warm chats cost no RPC at all. Chats not seen before cost one get_all_account_ids call for the
+    whole batch plus one get_basic_chat_info per chat and account, once per ROUTE_TTL, not per post."""
+    now = time.monotonic()
+    routes, misses = {}, []
+    with _route_lock:
+        for chat_id in dict.fromkeys(chat_ids):
+            entry = _route_cache.get(chat_id)
+            if entry is not None and entry[0] > now:
+                if entry[1] is not None:
+                    routes[chat_id] = entry[1]
+            else:
+                misses.append(chat_id)
+    gone = []
+    if misses:
+        rpc = dc_bot_instance.rpc
+        account_ids = rpc.get_all_account_ids()
+        fresh = {}
+        for chat_id in misses:
+            found, missing = None, bool(account_ids)
+            for acc_id in account_ids:
+                try:
+                    chat_info = rpc.get_basic_chat_info(acc_id, chat_id)
+                except Exception as e:
+                    missing = missing and _chat_gone(e)
+                    continue
+                is_private, topic_sender = notification_style(chat_info)
+                found = (acc_id, is_private, topic_sender)
+                break
+            if found:
+                routes[chat_id] = found
+                fresh[chat_id] = (now + ROUTE_TTL, found)
+            elif missing:
+                gone.append(chat_id)
+                fresh[chat_id] = (now + ROUTE_GONE_TTL, None)
+            # an RPC error that is not "no such chat" is not cached: the next post tries again
+        with _route_lock:
+            _route_cache.update(fresh)
+            while len(_route_cache) > ROUTE_CACHE_MAX:
+                _route_cache.popitem(last=False)
+    return routes, gone
+
+
+def fan_out(topic, subscribers, title, message, priority_raw, tags_raw, click_raw, send_priority,
+            source=None, file_path=None, skip_chat=None):
+    """Queues one notification per subscriber chat. Returns (futures of the queued sends, number of
+    sends the outbox refused). Runs in a worker thread (RPC calls block); a warm post makes no RPC."""
+    sends, refused = [], 0
+    if not subscribers or not dc_bot_instance or dc_accid is None:
+        return sends, refused
+    routes, gone = resolve_chat_routes(subscribers)
+    texts = {}  # the text only differs by is_private: format once per publication, not per subscriber
+    viewtype = attachment_viewtype(file_path) if file_path else None
+    unknown = 0
+    for chat_id in subscribers:
+        if chat_id == skip_chat:
+            continue
+        route = routes.get(chat_id)
+        if route is None:
+            unknown += 1
+            continue
+        acc_id, is_private, topic_sender = route
+        try:
+            if is_private not in texts:
+                texts[is_private] = format_notification(title, message, priority_raw, tags_raw, click_raw,
+                                                        topic, is_private)
+            msg_data = MsgData(text=texts[is_private])
+            if file_path:
+                msg_data.file = file_path
+                msg_data.viewtype = viewtype
+            if topic_sender:
+                msg_data.override_sender_name = f"#{topic}"
+            future = queue_notification(acc_id, chat_id, msg_data, send_priority, topic, source=source)
+        except Exception as e:
+            logger.error(f"Failed to queue {topic_tag(topic)} for chat {chat_id}: {e}")
+            continue
+        if future.done() and isinstance(future.exception(), OutboxFull):
+            refused += 1
+        else:
+            sends.append(future)
+    if unknown:
+        logger.warning(f"{topic_tag(topic)}: {unknown} subscriber chat(s) not found on any account")
+    _forget_gone_channels(gone)
+    logger.info(f"Published {topic_tag(topic)}: {len(sends)} queued, {refused} refused, "
+                f"{len(subscribers)} subscribers")
+    return sends, refused
 
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff", ".avif", ".heic"}
 
-def attachment_viewtype(path: str) -> str | None:
-    """Explicit viewtype for images. Without it the core sends a .webp as a plain file."""
-    ext = os.path.splitext(path)[1].lower()
-    if ext == ".gif":
-        return "Gif"
-    if ext in IMAGE_EXTENSIONS:
-        return "Image"
+
+def image_dimensions(path: str) -> tuple[int, int] | None:
+    """(width, height) from the file header of a PNG, GIF, JPEG, WebP or BMP, without decoding it.
+    None for anything else or a damaged header."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(32)
+            if head[:8] == b"\x89PNG\r\n\x1a\n" and head[12:16] == b"IHDR":
+                return int.from_bytes(head[16:20], "big"), int.from_bytes(head[20:24], "big")
+            if head[:6] in (b"GIF87a", b"GIF89a"):
+                return int.from_bytes(head[6:8], "little"), int.from_bytes(head[8:10], "little")
+            if head[:2] == b"BM":
+                width = int.from_bytes(head[18:22], "little", signed=True)
+                height = int.from_bytes(head[22:26], "little", signed=True)
+                return abs(width), abs(height)
+            if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+                kind = head[12:16]
+                if kind == b"VP8X":
+                    return (int.from_bytes(head[24:27], "little") + 1, int.from_bytes(head[27:30], "little") + 1)
+                if kind == b"VP8L" and head[20] == 0x2F:
+                    bits = int.from_bytes(head[21:25], "little")
+                    return (bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1
+                if kind == b"VP8 ":
+                    return int.from_bytes(head[26:28], "little") & 0x3FFF, int.from_bytes(head[28:30], "little") & 0x3FFF
+                return None
+            if head[:2] == b"\xff\xd8":  # JPEG: walk the segments to the first start-of-frame
+                f.seek(2)
+                for _ in range(200):
+                    marker = f.read(2)
+                    if len(marker) < 2 or marker[0] != 0xFF:
+                        return None
+                    while marker[1] == 0xFF:  # fill bytes
+                        marker = b"\xff" + f.read(1)
+                    code = marker[1]
+                    if code in (0xD8, 0x01) or 0xD0 <= code <= 0xD7:
+                        continue
+                    length = int.from_bytes(f.read(2), "big")
+                    if 0xC0 <= code <= 0xCF and code not in (0xC4, 0xC8, 0xCC):
+                        frame = f.read(5)
+                        return int.from_bytes(frame[3:5], "big"), int.from_bytes(frame[1:3], "big")
+                    f.seek(length - 2, 1)
+    except (OSError, IndexError, ValueError):
+        pass
     return None
+
+
+def attachment_viewtype(path: str) -> str | None:
+    """Explicit viewtype for images. Without it the core sends a .webp as a plain file.
+
+    The core decodes and may recode an image, and a tiny file can declare a huge pixel size, so an
+    image is only sent as one when its header says it is at most MAX_IMAGE_PIXELS; an unreadable header
+    (and any format this cannot read, such as HEIC) goes out as a plain file."""
+    ext = os.path.splitext(path)[1].lower()
+    if ext != ".gif" and ext not in IMAGE_EXTENSIONS:
+        return None
+    if os.path.exists(path):
+        size = image_dimensions(path)
+        if size is None or size[0] * size[1] > MAX_IMAGE_PIXELS:
+            return None
+    return "Gif" if ext == ".gif" else "Image"
 
 def safe_attachment_name(name: str, default_ext: str = "") -> str:
     """A file name that is safe to create in a temp dir: no path, no control characters."""
@@ -605,65 +868,274 @@ def _forget_gone_channels(chat_ids):
         logger.error(f"Could not remove gone channels {chat_ids}: {e}")
 
 
+def clip_bytes(value, limit: int) -> str:
+    """A string cut to at most `limit` UTF-8 bytes (never in the middle of a character)."""
+    if value is None:
+        return ""
+    value = value if isinstance(value, str) else str(value)
+    raw = value.encode("utf-8", "replace")
+    if len(raw) <= limit:
+        return value
+    return raw[:limit].decode("utf-8", "ignore")
+
+
+def clip_message(message: str) -> str:
+    """The notification text cut to MAX_MESSAGE_BYTES, with an ellipsis when something was cut."""
+    if len(message.encode("utf-8", "replace")) <= MAX_MESSAGE_BYTES:
+        return message
+    return clip_bytes(message, MAX_MESSAGE_BYTES - 3) + "..."
+
+
+async def read_body(request, limit: int) -> bytes:
+    """The request body, read in chunks and refused (BodyTooLarge) as soon as it passes `limit`:
+    nothing larger is ever held in memory. A client that sends too slowly is cut off by the caller."""
+    declared = request.content_length
+    if isinstance(declared, int) and declared > limit:
+        raise BodyTooLarge()
+    data = bytearray()
+    async for chunk in request.content.iter_chunked(65536):
+        data += chunk
+        if len(data) > limit:
+            raise BodyTooLarge()
+    return bytes(data)
+
+
+# ---- byte budgets for attachments (per publisher IP, per topic and for everybody, per hour) ----
+
+_budget_lock = threading.Lock()
+_budgets = collections.OrderedDict()  # key -> deque of [timestamp, bytes]
+BUDGET_WINDOW = 3600
+MAX_BUDGET_KEYS = 20000
+
+
+def _budget_limits(ip_bucket, topic):
+    return ((f"ip:{ip_bucket}", ATTACH_BYTES_PER_IP_HOUR), (f"topic:{topic}", ATTACH_BYTES_PER_TOPIC_HOUR),
+            ("all", ATTACH_BYTES_PER_HOUR))
+
+
+def budget_take(ip_bucket, topic, amount: int):
+    """Charges `amount` bytes to the publisher, topic and global hourly budgets, all or nothing.
+    Returns the entries (for budget_adjust) or None when one of the budgets has no room."""
+    now = time.monotonic()
+    entries = []
+    with _budget_lock:
+        windows = []
+        for key, limit in _budget_limits(ip_bucket, topic):
+            window = _budgets.get(key)
+            if window is None:
+                window = _budgets[key] = collections.deque()
+            while window and now - window[0][0] >= BUDGET_WINDOW:
+                window.popleft()
+            if sum(entry[1] for entry in window) + amount > limit:
+                return None
+            windows.append((key, window))
+        for key, window in windows:
+            entry = [now, amount]
+            window.append(entry)
+            entries.append(entry)
+            _budgets.move_to_end(key)
+        while len(_budgets) > MAX_BUDGET_KEYS:
+            _budgets.popitem(last=False)
+    return entries
+
+
+def budget_adjust(entries, amount: int):
+    """Sets what a take() really cost (a download that turned out smaller, or failed: 0)."""
+    with _budget_lock:
+        for entry in entries or ():
+            entry[1] = amount
+
+
+async def fetch_attachment(url: str, name: str, ip_bucket: str, topic: str):
+    """Downloads `url` into an attachment temp file. Returns the path, or None when the download is
+    refused or fails (the notification then goes out without a file).
+
+    Only public addresses are connected to (netguard: one resolution, checked and used), redirects are
+    not followed, the size and time are capped, and a publisher can start few downloads."""
+    allow_private = _allow_private_networks()
+    if not allow_private:
+        safe, reason = netguard.check_url_static(url)
+        if not safe:
+            log_throttled(logging.WARNING, "attach-blocked", "Blocked unsafe attachment URL: %s", reason)
+            raise AttachmentBlocked()
+    if not _hit(f"attach:{ip_bucket}", ATTACH_PER_IP_PER_MIN):
+        raise AttachmentLimited()
+    sem = _download_slots()
+    if sem.locked():
+        raise AttachmentBusy()
+    async with sem:
+        entries = budget_take(ip_bucket, topic, MAX_ATTACHMENT_BYTES)
+        if entries is None:
+            raise AttachmentLimited()
+        file_path, file_obj = None, None
+        try:
+            async with netguard.guarded_session(allow_private) as session:
+                async with session.get(url, allow_redirects=False) as resp:
+                    if resp.status != 200:
+                        logger.warning(f"Attachment download refused: status {resp.status}")
+                        return None
+                    declared = resp.content_length
+                    if declared is not None and declared > MAX_ATTACHMENT_BYTES:
+                        logger.warning(f"Attachment too large ({declared} bytes), not downloaded")
+                        return None
+                    file_obj = create_attachment_file(name, reserve_bytes=MAX_ATTACHMENT_BYTES)
+                    downloaded = 0
+                    async for chunk in resp.content.iter_chunked(65536):
+                        downloaded += len(chunk)
+                        if downloaded > MAX_ATTACHMENT_BYTES:
+                            logger.warning("Attachment too large, download stopped")
+                            return None
+                        file_obj.write(chunk)
+            with _temp_attach_lock:
+                _temp_attach_sizes[file_obj.name] = downloaded
+            _release_attachment(MAX_ATTACHMENT_BYTES - downloaded)
+            budget_adjust(entries, downloaded)
+            file_path = file_obj.name
+            return file_path
+        except AttachmentBudgetFull:
+            budget_adjust(entries, 0)
+            raise
+        except netguard.BlockedAddress as e:
+            logger.warning(f"Blocked attachment URL: {e}")
+            raise AttachmentBlocked()
+        except aiohttp.ClientConnectorError as e:
+            if isinstance(e.os_error, netguard.BlockedAddress):
+                logger.warning(f"Blocked attachment URL: {e.os_error}")
+                raise AttachmentBlocked()
+            logger.error(f"Error downloading attachment: {type(e).__name__}")
+            return None
+        except Exception as e:
+            logger.error(f"Error downloading attachment: {type(e).__name__}: {e}")
+            return None
+        finally:
+            if file_obj is not None:
+                file_obj.close()
+                if file_path is None:
+                    remove_file_when_sent(file_obj.name, [])
+            if file_path is None:
+                budget_adjust(entries, 0)
+
+
+_attach_sem = None
+
+
+def _download_slots():
+    global _attach_sem
+    if _attach_sem is None:
+        _attach_sem = asyncio.Semaphore(max(1, ATTACH_CONCURRENCY))
+    return _attach_sem
+
+
+_allow_private_cache = (0.0, False)
+
+
+def _allow_private_networks() -> bool:
+    """The owner's opt-in to fetch from private addresses (env, or the config row), re-read at most
+    every 30 seconds instead of once per request."""
+    global _allow_private_cache
+    if os.getenv("ALLOW_PRIVATE_NETWORKS", "").lower() in ("1", "true", "yes"):
+        return True
+    now = time.monotonic()
+    if now - _allow_private_cache[0] > 30:
+        try:
+            _allow_private_cache = (now, database.get_config("allow_private_networks") == "1")
+        except Exception:
+            _allow_private_cache = (now, False)  # unreadable setting: the safe answer
+    return _allow_private_cache[1]
+
+
+def publish_notification(topic, title, message, priority_int, priority_raw, tags_raw, click_raw,
+                         attach_url, subscribers, send_priority, source, file_path):
+    """Stores a notification, pushes it to open streams and queues it for every subscriber.
+    Runs in a worker thread: it writes to SQLite and, on a cold route cache, makes RPC calls."""
+    database.add_notification(topic, title, message, priority_int)
+    payload = {
+        "id": f"ntfy-{int(time.time()*1000)}",
+        "time": int(time.time()),
+        "event": "message",
+        "topic": topic,
+        "message": message
+    }
+    if title: payload["title"] = title
+    if priority_int: payload["priority"] = priority_int
+    if tags_raw: payload["tags"] = [t.strip() for t in tags_raw.split(',') if t.strip()]
+    if click_raw: payload["click"] = click_raw
+    if attach_url: payload["attach"] = attach_url
+    push_to_listeners(topic, payload)
+    return fan_out(topic, subscribers, title, message, priority_raw, tags_raw, click_raw, send_priority,
+                   source=source, file_path=file_path)
+
+
+def _first_header(request, *names, default=''):
+    for name in names:
+        value = request.headers.get(name)
+        if value:
+            return value
+    return default
+
+
 async def handle_ntfy_post(request):
+    loop = asyncio.get_running_loop()
     topic = request.match_info.get('topic')
-    
+
     # 1. Rate limiting
     ip = get_client_ip(request)
     if is_rate_limited(ip):
-        logger.warning(f"Rate limit exceeded for IP {ip}")
+        log_throttled(logging.WARNING, "rate-limit", "Rate limit exceeded for IP %s", ip)
         return web.Response(text="Rate limit exceeded. Try again later.", status=429, headers={"Retry-After": "60"})
 
-    # 2. Authentication
+    # 2. Authentication (the token never goes to the log, whichever way it came in)
     if AUTH_TOKEN:
         auth_header = request.headers.get("Authorization")
         token_from_query = request.query.get("auth")
         token_from_header = request.headers.get("X-Auth-Token")
-        
+
         valid = any(hmac.compare_digest(str(candidate or "").encode("utf-8"), expected.encode("utf-8"))
                     for candidate, expected in ((auth_header, f"Bearer {AUTH_TOKEN}"),
                                                 (token_from_query, AUTH_TOKEN),
                                                 (token_from_header, AUTH_TOKEN)))
 
         if not valid:
-            logger.warning(f"Unauthorized access attempt from IP {ip}")
+            log_throttled(logging.WARNING, "unauthorized", "Unauthorized access attempt from IP %s", ip)
             return web.Response(text="Unauthorized. Please provide a valid AUTH_TOKEN.", status=401)
 
-    # Log incoming request for debugging
-    logger.info(f"Incoming POST to {request.path}")
-    
     if not topic:
         # Fallback to headers or query params
         topic = request.headers.get('X-Topic') or request.headers.get('Topic') or request.query.get('topic') or request.query.get('t')
 
-    title = request.headers.get('Title') or request.headers.get('X-Title') or request.headers.get('ti') or request.headers.get('t', '')
-    priority_raw = request.headers.get('Priority') or request.headers.get('X-Priority') or request.headers.get('prio') or request.headers.get('p', '3')
-    tags_raw = request.headers.get('Tags') or request.headers.get('X-Tags') or request.headers.get('tag') or request.headers.get('ta', '')
-    click_raw = request.headers.get('Click') or request.headers.get('X-Click', '')
-    attach_url = request.headers.get('Attach') or request.headers.get('X-Attach', '')
-    filename = request.headers.get('Filename') or request.headers.get('X-Filename') or request.headers.get('File') or request.headers.get('f', '')
+    title = _first_header(request, 'Title', 'X-Title', 'ti', 't')
+    priority_raw = _first_header(request, 'Priority', 'X-Priority', 'prio', 'p', default='3')
+    tags_raw = _first_header(request, 'Tags', 'X-Tags', 'tag', 'ta')
+    click_raw = _first_header(request, 'Click', 'X-Click')
+    attach_url = _first_header(request, 'Attach', 'X-Attach')
+    filename = _first_header(request, 'Filename', 'X-Filename', 'File', 'f')
     # Header values from non-UTF-8 clients arrive with surrogate escapes; fix them up.
-    message_header = (request.headers.get('Message') or request.headers.get('X-Message')
-                      or request.headers.get('Msg') or request.headers.get('X-Msg')
-                      or request.headers.get('m', ''))
+    message_header = _first_header(request, 'Message', 'X-Message', 'Msg', 'X-Msg', 'm')
     topic, title, tags_raw, filename, message_header = (fix_header_text(v) if isinstance(v, str) else v
                                          for v in (topic, title, tags_raw, filename, message_header))
-    
 
     if topic is not None and not valid_topic(topic):
         return web.Response(status=400, text="Invalid topic name")
 
-    file_path = None
+    ip_bucket = _ip_bucket(ip)
     body = b""
-    sends = []
     message = ""
-    
-    # Handle JSON body (Uptime Kuma uses this)
     content_type = request.headers.get('Content-Type', '')
-    if 'application/json' in content_type:
+    is_json = 'application/json' in content_type
+    is_upload = bool(filename) and not attach_url and not is_json
+    try:
+        raw = await asyncio.wait_for(read_body(request, MAX_UPLOAD_BYTES if is_upload else MAX_BODY_BYTES),
+                                     BODY_READ_TIMEOUT)
+    except BodyTooLarge:
+        return web.Response(status=413, text="Request body too large")
+    except asyncio.TimeoutError:
+        return web.Response(status=408, text="Request body too slow")
+
+    # Handle JSON body (Uptime Kuma uses this)
+    if is_json:
         try:
-            # Read bytes and decode ourselves: request.json()/text() raise on non-UTF-8 bodies.
-            data = json.loads(decode_body(await request.read(), content_type))
+            # Decode ourselves: request.json()/text() raise on non-UTF-8 bodies.
+            data = json.loads(decode_body(raw, content_type))
             if not topic:
                 topic = data.get('topic')
             if not valid_topic(topic):
@@ -676,175 +1148,94 @@ async def handle_ntfy_post(request):
             filename = data.get('filename', filename)
             if 'tags' in data:
                 if isinstance(data['tags'], list):
-                    tags_raw = ','.join(data['tags'])
+                    tags_raw = ','.join(str(t) for t in data['tags'])
                 else:
                     tags_raw = str(data['tags'])
         except Exception as e:
-            logger.error(f"Failed to parse JSON body: {e}")
-            message = decode_body(await request.read(), content_type)
+            logger.error(f"Failed to parse JSON body: {type(e).__name__}")
+            message = decode_body(raw, content_type)
+    elif is_upload:
+        # Direct binary body upload: the body is the file, the text comes from the Message header (ntfy protocol)
+        body = raw
+        if body:
+            message = message_header or "📎 File attachment"
     else:
-        if filename and not attach_url:
-            # Direct binary body upload (Step 6)
-            body = await request.read()
-            if body:
-                # The body is the file, so the text comes from the Message header (ntfy protocol)
-                message = message_header or "📎 File attachment"
-        else:
-            message = decode_body(await request.read(), content_type)
-            
+        message = decode_body(raw, content_type)
+
     if not message:
         message = message_header
 
     if not valid_topic(topic):
         return web.Response(status=400, text="Invalid topic name")
 
+    # Sanitize all strings (surrogates would break the RPC encoding) and cut them to their limits
+    topic = sanitize_string(topic)
+    title = clip_bytes(sanitize_string(title if isinstance(title, str) else str(title or "")), MAX_TITLE_BYTES)
+    priority_raw = clip_bytes(sanitize_string(priority_raw if isinstance(priority_raw, str) else str(priority_raw)), 16)
+    tags_raw = clip_bytes(sanitize_string(tags_raw if isinstance(tags_raw, str) else str(tags_raw or "")), MAX_TAGS_BYTES)
+    click_raw = clip_bytes(sanitize_string(click_raw if isinstance(click_raw, str) else str(click_raw or "")), MAX_CLICK_BYTES)
+    attach_url = clip_bytes(sanitize_string(attach_url if isinstance(attach_url, str) else str(attach_url or "")), MAX_URL_BYTES)
+    filename = clip_bytes(sanitize_string(filename if isinstance(filename, str) else str(filename or "")), MAX_FILENAME_BYTES)
+    message = clip_message(sanitize_string(message if isinstance(message, str) else str(message or "")))
+
+    if not message or not str(message).strip():
+        return web.Response(status=400, text="Message body required")
+
+    if attach_url and not netguard.check_url_static(attach_url)[0] and not _allow_private_networks():
+        attach_url = ""  # an internal or malformed URL is neither fetched nor forwarded to streams
+
+    # Cheap checks first: nothing is downloaded, written or looked up for a request that fails them
     if not _hit(f"topic:{topic}", TOPIC_RATE_MAX):
         return web.Response(status=429, text="Topic rate limit exceeded", headers={"Retry-After": "60"})
-    subscribers = database.get_subscribers(topic)
-    if dc_outbox.waiting_total() + len(subscribers) > OUTBOX_MAX_QUEUED:
+
+    priority_int = parse_priority(priority_raw)
+    send_priority = outbox_priority(priority_int)
+    if priority_int >= 4 and not AUTH_TOKEN and not (
+            _hit(f"urgent:{topic}", URGENT_PER_TOPIC_PER_MIN) and _hit(f"urgent-ip:{ip_bucket}", URGENT_PER_IP_PER_MIN)):
+        send_priority = PRIO_NORMAL
+
+    subscribers = await loop.run_in_executor(None, database.get_subscribers, topic)
+    source = f"ip:{ip_bucket}"
+    if (dc_outbox.waiting_total() + len(subscribers) > OUTBOX_MAX_QUEUED
+            or not dc_outbox.admit(len(subscribers), send_priority, source=source, topic=topic)):
         return web.Response(status=503, text="Notification backlog full", headers={"Retry-After": "60"})
 
+    file_path = None
+    sends = []
+    budget_entries = None
     try:
-        if body:
+        if body and subscribers:
+            budget_entries = budget_take(ip_bucket, topic, len(body))
+            if budget_entries is None:
+                return web.Response(status=429, text="Attachment budget used up", headers={"Retry-After": "600"})
             f = create_attachment_file(filename, reserve_bytes=len(body))
             file_path = f.name
             with f:
                 f.write(body)
+        elif attach_url and subscribers and ATTACH_URL_ENABLED:
+            try:
+                file_path = await fetch_attachment(attach_url, filename or os.path.basename(urllib.parse.urlparse(attach_url).path),
+                                                   ip_bucket, topic)
+            except AttachmentLimited:
+                return web.Response(status=429, text="Attachment limit used up", headers={"Retry-After": "60"})
+            except AttachmentBusy:
+                return web.Response(status=503, text="Too many attachment downloads", headers={"Retry-After": "30"})
+            except AttachmentBlocked:
+                attach_url = ""  # Do not forward an unsafe internal URL
 
-        # External attachment from URL (Step 5)
-        if attach_url and not file_path:
-            safe, reason = await asyncio.get_running_loop().run_in_executor(None, is_safe_url, attach_url)
-            if not safe:
-                logger.warning(f"Blocked unsafe attachment URL {attach_url}: {reason}")
-                attach_url = ""  # Do not forward unsafe internal URL
-            else:
-                try:
-                    parsed_url = urllib.parse.urlparse(attach_url)
-                    att_name = filename or os.path.basename(parsed_url.path)
-                    timeout = aiohttp.ClientTimeout(total=15)
-                    async with aiohttp.ClientSession(timeout=timeout) as session:
-                        async with session.get(attach_url, allow_redirects=False) as resp:
-                            if resp.status == 200:
-                                f = create_attachment_file(att_name, reserve_bytes=MAX_ATTACHMENT_BYTES)
-                                downloaded = 0
-                                exceeded = False
-                                try:
-                                    async for chunk in resp.content.iter_chunked(65536):
-                                        downloaded += len(chunk)
-                                        if downloaded > MAX_ATTACHMENT_BYTES:
-                                            exceeded = True
-                                            break
-                                        f.write(chunk)
-                                    if not exceeded:
-                                        with _temp_attach_lock:
-                                            _temp_attach_sizes[f.name] = downloaded
-                                        _release_attachment(MAX_ATTACHMENT_BYTES - downloaded)
-                                        file_path = f.name
-                                finally:
-                                    f.close()
-                                    if file_path != f.name:
-                                        remove_file_when_sent(f.name, [])
-                            else:
-                                logger.warning(f"Failed to download attachment from {attach_url}, status: {resp.status}")
-                except AttachmentBudgetFull:
-                    raise
-                except Exception as e:
-                    logger.error(f"Error downloading attachment from {attach_url}: {e}")
-
-        # Sanitize all strings to prevent UnicodeEncodeError with surrogate characters
-        topic = sanitize_string(topic)
-        title = sanitize_string(title)
-        priority_raw = sanitize_string(priority_raw)
-        tags_raw = sanitize_string(tags_raw)
-        click_raw = sanitize_string(click_raw)
-        attach_url = sanitize_string(attach_url)
-        filename = sanitize_string(filename)
-        message = sanitize_string(message)
-
-        if not topic:
-            logger.warning(f"Request to {request.path} failed: Topic required")
-            return web.Response(status=400, text="Topic required. Use /{topic}, Topic header or 'topic' in JSON.")
-
-        if not message or not str(message).strip():
-            return web.Response(status=400, text="Message body required")
-
-        # Save to database
-        priority_int = parse_priority(priority_raw)
-        send_priority = outbox_priority(priority_int)
-        if priority_int >= 4 and not AUTH_TOKEN and not _hit(f"urgent:{topic}", URGENT_PER_TOPIC_PER_MIN):
-            send_priority = PRIO_NORMAL
-        database.add_notification(topic, title, message, priority_int)
-
-        # Pub/Sub push
-        msg_payload = {
-            "id": f"ntfy-{int(time.time()*1000)}",
-            "time": int(time.time()),
-            "event": "message",
-            "topic": topic,
-            "message": message
-        }
-        if title: msg_payload["title"] = title
-        if priority_int: msg_payload["priority"] = priority_int
-        if tags_raw: msg_payload["tags"] = [t.strip() for t in tags_raw.split(',') if t.strip()]
-        if click_raw: msg_payload["click"] = click_raw
-        if attach_url: msg_payload["attach"] = attach_url
-    
-        push_to_listeners(topic, msg_payload)
-
-        # Broadcast to subscribers
-        gone_chats = []
-        if subscribers and dc_bot_instance and dc_accid is not None:
-            account_ids = dc_bot_instance.rpc.get_all_account_ids()
-            for dc_chat_id in subscribers:
-                logger.info(f"Preparing to send topic '{topic}' to chat {dc_chat_id}...")
-            
-                success = False
-                gone = bool(account_ids)
-                for acc_id in account_ids:
-                    try:
-                        chat_info = dc_bot_instance.rpc.get_basic_chat_info(acc_id, dc_chat_id)
-                        gone = False  # the chat exists; a later send error must not drop it
-                        is_private, topic_sender = notification_style(chat_info)
-                        logger.info(f"Chat {dc_chat_id} found on account {acc_id}, is_private: {is_private}")
-                    except Exception as e:
-                        # This exception means the chat doesn't exist on this account, try next account
-                        gone = gone and _chat_gone(e)
-                        continue
-
-                    try:
-                        formatted_msg = format_notification(title, message, priority_raw, tags_raw, click_raw, topic, is_private)
-                    
-                        msg_data = MsgData(text=formatted_msg)
-                        if file_path:
-                            msg_data.file = file_path
-                            msg_data.viewtype = attachment_viewtype(file_path)
-                    
-                        if topic_sender:
-                            msg_data.override_sender_name = f"#{topic}"
-                    
-                        sends.append(queue_notification(acc_id, dc_chat_id, msg_data, send_priority, topic))
-                        logger.info(f"Queued topic '{topic}' for chat {dc_chat_id} on account {acc_id}")
-                        success = True
-                        break # Break out of account loop, we found it!
-                    except Exception as e:
-                        logger.error(f"Failed to send to {dc_chat_id} on account {acc_id}: {e}")
-                        # Even if send_msg fails, we found the right account but something else broke.
-                        # We log it and break out of the account loop.
-                        with open("data/debug.log", "a") as f:
-                            f.write(f"Failed to send to {dc_chat_id} on account {acc_id}: {e}\n")
-                        break
-
-                if not success:
-                    logger.warning(f"Could not find chat {dc_chat_id} on any configured account.")
-                    if gone:
-                        gone_chats.append(dc_chat_id)
-            _forget_gone_channels(gone_chats)
-
+        sends, refused = await loop.run_in_executor(
+            None, publish_notification, topic, title, message, priority_int, priority_raw, tags_raw,
+            click_raw, attach_url, subscribers, send_priority, source, file_path)
+        if refused:
+            return web.Response(status=503, text="Notification backlog full: not all subscribers were queued",
+                                headers={"Retry-After": "60"})
         return web.json_response({"id": "ntfy-compat", "time": int(time.time()), "event": "message", "topic": topic, "message": message})
     except AttachmentBudgetFull:
+        budget_adjust(budget_entries, 0)
         return web.Response(status=503, text="Attachment disk budget full", headers={"Retry-After": "60"})
     finally:
         remove_file_when_sent(file_path, sends)
+
 
 async def handle_index(request):
     if not check_rate_limit(request, bucket="web_view", max_requests=120, window_seconds=60):
@@ -999,6 +1390,12 @@ async def handle_index(request):
     index_page_html_cache = html
     return web.Response(text=html, content_type="text/html")
 
+def _topic_page_data(topic):
+    """(bot url, newest 50 notifications of the topic): two reads, off the event loop."""
+    return (database.get_config("bot_url") or "https://ntfy.gluek.info",
+            database.get_recent_notifications([topic], limit=50))
+
+
 async def handle_topic_view(request):
     if not check_rate_limit(request, bucket="web_view", max_requests=120, window_seconds=60):
         return web.Response(text="Rate limit exceeded. Try again later.", status=429, headers={"Retry-After": "60"})
@@ -1009,7 +1406,8 @@ async def handle_topic_view(request):
     if not valid_topic(topic) or topic.startswith('.') or topic in ['favicon.ico', 'robots.txt']:
         return web.Response(status=404)
 
-    bot_url = database.get_config("bot_url") or "https://ntfy.gluek.info"
+    loop = asyncio.get_running_loop()
+    bot_url, notifications = await loop.run_in_executor(None, _topic_page_data, topic)
     topic_url = f"{bot_url.rstrip('/')}/{topic}"
     
     # Get SecureJoin link (same as on index page)
@@ -1029,7 +1427,6 @@ async def handle_topic_view(request):
     parsed_url = urllib.parse.urlparse(bot_url)
     display_host = parsed_url.netloc or "ntfy.gluek.info"
 
-    notifications = database.get_recent_notifications([topic], limit=50)
     server_tz = datetime.datetime.now().astimezone().tzname()
     
     auth_field_html = ""
@@ -1852,7 +2249,8 @@ async def handle_ntfy_json(request):
                      "event": "open", "topic": topic})
         since = request.query.get('since', '')
         if since:
-            for row in database.get_messages_since(topic, since):
+            rows = await asyncio.get_running_loop().run_in_executor(None, database.get_messages_since, topic, since)
+            for row in rows:
                 payload = {"id": str(row['id']), "time": row['created_at'], "event": "message",
                            "topic": topic, "message": row['message']}
                 if row['title']: payload['title'] = row['title']
@@ -1889,55 +2287,21 @@ async def handle_ntfy_json(request):
                     del _stream_counts[ip]
     return response
 
-async def publish_stats():
+def _publish_stats_sync():
     topic = "stats"
     title = "Daily Server Stats"
-    priority_int = 3
     priority_raw = "3"
-    tags_raw = "bar_chart"
-    
+
     last_24h = database.get_notifications_last_24h()
-    
     message = f"📊 Ntfy Bot Statistics\n\nNotifications received in the last 24h: {last_24h}"
-    
-    # Save to database
-    database.add_notification(topic, title, message, priority_int)
+    # Stored, streamed and sent to the subscribers by the same path as an HTTP post (routes cached, one
+    # account lookup per batch at most), as low-priority jobs
+    publish_notification(topic, title, message, 3, priority_raw, "bar_chart", "", "",
+                         database.get_subscribers(topic), PRIO_LOW, "daily-stats", None)
 
-    # Pub/Sub push
-    msg_payload = {
-        "id": f"ntfy-{int(time.time()*1000)}",
-        "time": int(time.time()),
-        "event": "message",
-        "topic": topic,
-        "message": message,
-        "title": title,
-        "priority": priority_int,
-        "tags": [tags_raw]
-    }
-    push_to_listeners(topic, msg_payload)
 
-    # Broadcast to subscribers
-    subscribers = database.get_subscribers(topic)
-    if subscribers and dc_bot_instance and dc_accid is not None:
-        for dc_chat_id in subscribers:
-            success = False
-            for acc_id in dc_bot_instance.rpc.get_all_account_ids():
-                try:
-                    chat_info = dc_bot_instance.rpc.get_basic_chat_info(acc_id, dc_chat_id)
-                    is_private, topic_sender = notification_style(chat_info)
-                except Exception:
-                    continue
-
-                try:
-                    formatted_msg = format_notification(title, message, priority_raw, tags_raw, "", topic, is_private)
-                    msg_data = MsgData(text=formatted_msg)
-                    if topic_sender:
-                        msg_data.override_sender_name = f"#{topic}"
-                    queue_notification(acc_id, dc_chat_id, msg_data, PRIO_LOW, topic)
-                    success = True
-                    break
-                except Exception:
-                    break
+async def publish_stats():
+    await asyncio.get_running_loop().run_in_executor(None, _publish_stats_sync)
 
 async def _stats_publisher_loop():
     while True:
@@ -1953,40 +2317,50 @@ async def _stats_publisher_loop():
         except Exception as e:
             logger.error(f"Failed to publish stats: {e}")
 
-async def _run_web_server():
-    global web_server_loop
-    web_server_loop = asyncio.get_running_loop()
-    app = web.Application(client_max_size=15 * 1024 * 1024)
+def build_app():
+    # Bodies are read in bounded chunks by read_body(); this only bounds aiohttp's own readers
+    app = web.Application(client_max_size=max(MAX_UPLOAD_BYTES, MAX_BODY_BYTES))
     app.router.add_get('/', handle_index)
     app.router.add_get('/robots.txt', handle_robots)
     # Add routes for all static files
     for static_file in [
-        'favicon-96x96.png', 'favicon.svg', 'favicon.ico', 
+        'favicon-96x96.png', 'favicon.svg', 'favicon.ico',
         'apple-touch-icon.png', 'site.webmanifest', 'icon.png',
         'web-app-manifest-192x192.png', 'web-app-manifest-512x512.png'
     ]:
         app.router.add_get(f'/{static_file}', handle_static)
-    
+
     app.router.add_post('/', handle_ntfy_post)
     app.router.add_post('/{topic}', handle_ntfy_post)
     app.router.add_put('/', handle_ntfy_post)
     app.router.add_put('/{topic}', handle_ntfy_post)
     app.router.add_get('/{topic}/json', handle_ntfy_json)
     app.router.add_get('/{topic}', handle_topic_view)
-    
-    runner = web.AppRunner(app)
+    return app
+
+
+def make_runner(app):
+    # No access log: its request line carries the query string (`?auth=` token) and the topic, which for
+    # a channel is its publish password. Errors still go to the application log.
+    return web.AppRunner(app, access_log=None)
+
+
+async def _run_web_server():
+    global web_server_loop
+    web_server_loop = asyncio.get_running_loop()
+    runner = make_runner(build_app())
     await runner.setup()
-    
+
     port = int(os.getenv("PORT", "8080"))
     site = web.TCPSite(runner, '0.0.0.0', port)
-    
+
     logger.info(f"Starting web server on 0.0.0.0:{port}...")
     await site.start()
     logger.info("Web server is UP and running.")
-    
+
     # Start stats publisher
     asyncio.create_task(_stats_publisher_loop())
-    
+
     # Keep server running
     while True:
         await asyncio.sleep(3600)
@@ -1999,8 +2373,11 @@ def start_web_server_thread():
 
 @dc_cli.on(events.NewMessage(command="/debug"))
 def debug_command(bot, accid, event):
-    """Print debug info about subscriptions."""
+    """Print debug info about subscriptions (administrator only: it shows who follows a topic)."""
     chat_id = event.msg.chat_id
+    if not _is_dc_admin(bot, accid, event.msg.from_id):
+        _dc_send_msg_with_stats(bot, accid, chat_id, MsgData(text="❌ This command is only for the administrator."))
+        return
     args = event.payload
     
     topic = args.strip() if args.strip() else "test"
@@ -2109,6 +2486,44 @@ def on_init(bot, args):
     web_thread = threading.Thread(target=start_web_server_thread, daemon=True)
     web_thread.start()
 
+GROUP_BOT_SCAN_MAX = 50       # members looked at per group
+GROUP_BOT_TTL = 600           # seconds an answer for a group is reused
+_group_bot_cache = collections.OrderedDict()
+_group_bot_lock = threading.Lock()
+
+
+def _group_has_other_bot(bot, accid, chat_id) -> bool:
+    """True if another bot is in the group (then /stats stays silent so bots do not all answer).
+    Costs one get_chat_contacts plus at most GROUP_BOT_SCAN_MAX get_contact calls per group per
+    GROUP_BOT_TTL, not per message: a member of a large group cannot turn each /stats into hundreds
+    of RPC calls."""
+    key = (accid, chat_id)
+    now = time.monotonic()
+    with _group_bot_lock:
+        cached = _group_bot_cache.get(key)
+        if cached and cached[0] > now:
+            return cached[1]
+    result = False
+    try:
+        bot_count = 0
+        for contact_id in list(bot.rpc.get_chat_contacts(accid, chat_id))[:GROUP_BOT_SCAN_MAX]:
+            if contact_id == 1:
+                bot_count += 1
+                continue
+            if getattr(bot.rpc.get_contact(accid, contact_id), "is_bot", False):
+                bot_count += 1
+                if bot_count > 1:
+                    break
+        result = bot_count > 1
+    except Exception:
+        pass
+    with _group_bot_lock:
+        _group_bot_cache[key] = (now + GROUP_BOT_TTL, result)
+        while len(_group_bot_cache) > 1000:
+            _group_bot_cache.popitem(last=False)
+    return result
+
+
 def setup_custom_command_parser(bot, allowed_prefixes):
     original_parse_command = bot._parse_command
 
@@ -2116,6 +2531,15 @@ def setup_custom_command_parser(bot, allowed_prefixes):
         text = event.msg.text
         if not text:
             original_parse_command(accid, event)
+            return
+
+        if text.lstrip().startswith("/") and not _hit(f"cmd:{accid}:{event.msg.from_id}", COMMAND_RATE_MAX):
+            # Over the per-user limit: no handler runs and nothing is sent back (a reply would cost
+            # a send of the shared budget, and answering is what the flood is after)
+            log_throttled(logging.INFO, f"cmd-limit:{accid}:{event.msg.from_id}",
+                          "Command limit reached for contact %s", event.msg.from_id)
+            event.command = ""
+            event.payload = ""
             return
 
         parts = text.split(maxsplit=1)
@@ -2166,24 +2590,9 @@ def setup_custom_command_parser(bot, allowed_prefixes):
                 except Exception:
                     is_group = False
                 
-                if is_group:
-                    try:
-                        contacts = bot.rpc.get_chat_contacts(accid, event.msg.chat_id)
-                        bot_count = 0
-                        for contact_id in contacts:
-                            if contact_id == 1:
-                                bot_count += 1
-                                continue
-                            c = bot.rpc.get_contact(accid, contact_id)
-                            if getattr(c, "is_bot", False):
-                                bot_count += 1
-                                if bot_count > 1:
-                                    break
-                        if bot_count > 1:
-                            event.command = ""
-                            event.payload = ""
-                    except Exception:
-                        pass
+                if is_group and _group_has_other_bot(bot, accid, event.msg.chat_id):
+                    event.command = ""
+                    event.payload = ""
 
     bot._parse_command = custom_parse_command
 
@@ -2208,9 +2617,13 @@ def on_start(bot, _args):
         # Show configured admin and transports
         admin_email = database.get_config("admin_dc_email")
         admin_fp = database.get_admin_fingerprint()
-        if admin_email:
-            fp_suffix = f" ({admin_fp[-8:].upper()})" if admin_fp else ""
-            print(f"Bot Administrator: {admin_email}{fp_suffix}")
+        if admin_fp:
+            print(f"Bot Administrator: {admin_email or 'key'} ({admin_fp[-8:].upper()})")
+        elif admin_email:
+            bot.logger.warning(f"Admin address {admin_email} is stored without a key fingerprint, so nobody is "
+                               f"admin. Run: python set_admin.py --fingerprint <40 hex> (see README).")
+        else:
+            bot.logger.warning("No admin is set: the first user to send /initadmin in a private chat becomes admin.")
             
         try:
             transports = bot.rpc.list_transports(dc_accid)
@@ -2228,6 +2641,7 @@ def on_start(bot, _args):
                 try:
                     time.sleep(3600)
                     database.cleanup_old_records()
+                    _check_blob_dir_size()
                 except Exception as e:
                     bot.logger.error(f"Error in background cleanup: {e}")
         threading.Thread(target=_bg_cleanup_worker, daemon=True).start()
@@ -2250,6 +2664,33 @@ def on_start(bot, _args):
             print("\n" + "=" * 50 + "\n")
         except Exception as e:
             bot.logger.error(f"Failed to generate QR code: {e}")
+
+def _dir_size(path) -> int:
+    total = 0
+    stack = [path]
+    while stack:
+        try:
+            with os.scandir(stack.pop()) as entries:
+                for entry in entries:
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append(entry.path)
+                    elif entry.is_file(follow_symlinks=False):
+                        total += entry.stat(follow_symlinks=False).st_size
+        except OSError:
+            continue
+    return total
+
+
+def _check_blob_dir_size():
+    """Hourly: warn when the core's data directory (the blobs of sent attachments live there for 24 h)
+    grows past BLOB_DIR_WARN_MB, before the disk fills."""
+    if not BLOB_DIR_WARN_MB:
+        return
+    size = _dir_size(os.path.expanduser("~/.config/ntfybot"))
+    if size > BLOB_DIR_WARN_MB * 1024 * 1024:
+        logger.warning(f"Core data directory is {size // (1024 * 1024)} MB (warning level {BLOB_DIR_WARN_MB} MB): "
+                       f"check attachment traffic and free disk space")
+
 
 def _get_contact_fingerprint(bot, accid, contact_id, contact=None):
     """The contact's key fingerprint, or None; see dc_fingerprint. `contact` is unused, kept for callers."""
@@ -2287,36 +2728,21 @@ def _is_private_chat(bot, accid, chat_id) -> bool:
     return False
 
 def _is_dc_admin(bot, accid, contact_id):
-    """Check if the given contact is the bot administrator (by email or fingerprint)."""
+    """True only if the contact's key fingerprint is the stored admin fingerprint.
+
+    An address is never enough: a message with a forged From can make the core show a contact with the
+    admin's address, but not with the admin's key. With only an address stored (an old `set_admin.py
+    --email`) nobody is admin until `set_admin.py --fingerprint` is run."""
     try:
-        contact = None
-        try:
-            contact = bot.rpc.get_contact(accid, contact_id)
-        except Exception:
-            pass
-        
-        # 1. Check fingerprint (strongest)
         admin_fp = database.get_admin_fingerprint()
-        if admin_fp:
-            c_fp = _get_contact_fingerprint(bot, accid, contact_id, contact=contact)
-            bot.logger.debug(f"Admin check (fp): stored={admin_fp}, current={c_fp}")
-            if c_fp:
-                # c_fp might be a comma-separated list if multiple keys were found
-                if admin_fp.upper() in c_fp.upper().split(','):
-                    return True
-            
-            # If fingerprint is set but didn't match, we REJECT even if email matches (security)
-            bot.logger.warning(f"Admin fingerprint missing or mismatched for {contact_id}")
+        if not admin_fp:
             return False
-        
-        # 2. Check email (legacy or initial setup)
-        if contact:
-            sender_email = contact.address
-            admin_email = database.get_config("admin_dc_email")
-            if admin_email and admin_email.lower() == sender_email.lower():
-                bot.logger.debug(f"Admin check (email): stored={admin_email}, current={sender_email}")
-                return True
-            
+        c_fp = _get_contact_fingerprint(bot, accid, contact_id)
+        bot.logger.debug(f"Admin check (fp): stored={admin_fp}, current={c_fp}")
+        # c_fp might be a comma-separated list if multiple keys were found
+        if c_fp and admin_fp.strip().upper() in [part.strip() for part in c_fp.upper().split(',')]:
+            return True
+        bot.logger.warning(f"Admin fingerprint missing or mismatched for {contact_id}")
     except Exception as e:
         bot.logger.error(f"Error during admin verification: {e}")
     return False
@@ -2325,15 +2751,18 @@ def get_help_text(bot, accid, from_id):
     contact = bot.rpc.get_contact(accid, from_id)
     sender_email = contact.address
     admin_email = database.get_config("admin_dc_email")
-    
+    admin_fp = database.get_admin_fingerprint()
+    example_topic = f"demo-{secrets.token_hex(4)}"  # a topic of one's own: nobody else posts to it
+
     bot_url = database.get_config("bot_url") or "https://ntfy.gluek.info"
-    
+
     help_text = (
         f"👋 Hi {sender_email}!\n\n"
         f"I'm the Ntfy Bot hosted at {bot_url}\n\n"
         f"I receive HTTP POST requests and broadcast them to subscribed topics.\n\n"
-        f"Try me with `/sub test` and then send message with curl:\n"
-        f"`curl -d \"Hello from ntfy\" {bot_url}/test`\n\n"
+        f"Try me with `/sub {example_topic}` and then send message with curl:\n"
+        f"`curl -d \"Hello from ntfy\" {bot_url}/{example_topic}`\n"
+        f"(Anyone who knows a topic name can post to it and read it: pick a name nobody guesses.)\n\n"
         f"**Commands:**\n"
         f"/sub <topic> — Subscribe to a topic\n"
         f"/unsub <topic> — Unsubscribe from a topic\n"
@@ -2351,15 +2780,14 @@ def get_help_text(bot, accid, from_id):
     
         
     is_actually_admin = _is_dc_admin(bot, accid, from_id)
-    if not admin_email:
+    if not admin_email and not admin_fp:
         help_text += (
             f"**Initialisation Command:**\n"
             f"/initadmin — Claim bot ownership (if no admin is set)\n\n"
         )
     elif is_actually_admin:
-        admin_fp = database.get_admin_fingerprint()
         fp_suffix = f" ({admin_fp[-8:].upper()})" if admin_fp else ""
-        help_text += f"👑 **Admin:** `{admin_email}`{fp_suffix}\n\n"
+        help_text += f"👑 **Admin:** `{admin_email or 'key'}`{fp_suffix}\n\n"
         help_text += (
             f"**Admin Commands:**\n"
             f"/accounts — List configured bot accounts\n"
@@ -2404,22 +2832,23 @@ def initadmin_command(bot, accid, event):
     admin_fp = database.get_admin_fingerprint()
 
     if admin_email or admin_fp:
-        _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ Admin is already set. Use `set_admin.py` on the server to change."))
+        _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ Admin is already set. Use `set_admin.py` on the server to change (an admin needs `--fingerprint`)."))
         return
 
     contact = bot.rpc.get_contact(accid, msg.from_id)
     email = contact.address
-    database.set_config("admin_dc_email", email)
-
     fp = _get_contact_fingerprint(bot, accid, msg.from_id, contact=contact)
-    if fp:
-        first_fp = fp.split(',')[0]
-        database.set_admin_fingerprint(first_fp)
+    first_fp = fp.split(',')[0].strip() if isinstance(fp, str) else ""
+    if not first_fp:
+        # An address alone proves nothing (it can be forged), so no admin is set without a key
         _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=
-            f"✅ You are now the admin!\n\nEmail: `{email}`\nFingerprint: `{first_fp[-8:]}`"))
-    else:
-        _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=
-            f"✅ You are now the admin!\n\nEmail: `{email}`\n⚠️ Fingerprint not available yet (will be used after key exchange)."))
+            "❌ I cannot read your key fingerprint yet. Send me one more message in this private chat, "
+            "then run /initadmin again."))
+        return
+    database.set_config("admin_dc_email", email)
+    database.set_admin_fingerprint(first_fp)
+    _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=
+        f"✅ You are now the admin!\n\nEmail: `{email}`\nFingerprint: `{first_fp[-8:]}`"))
 
 def reaction_text(topic: str, icon: str = "📋") -> str:
     """Reaction that reads "<icon> topic". The core accepts any string of under 30 bytes without
@@ -2444,7 +2873,8 @@ def react_or_reply(bot, accid, msg, icon: str, topic: str, fallback_text: str) -
 
     try:
         fut = dc_outbox.submit(lambda: bot.rpc.send_reaction(accid, msg.id, [reaction_text(topic, icon)]),
-                               priority=PRIO_REPLY, label=f"reaction in chat {msg.chat_id}")
+                               priority=PRIO_REPLY, label=f"reaction in chat {msg.chat_id}",
+                               source=f"chat:{accid}:{msg.chat_id}")
         fut.add_done_callback(reacted)
     except Exception as e:
         logger.warning(f"Could not queue reaction, replying instead: {e}")
@@ -2468,7 +2898,7 @@ def _topic_from_quote(quote, chat_id) -> str | None:
     topic comes from the quoted sender name; only if this chat is subscribed to it.
     """
     m = re.match(r'^`\[(.+?)\]`', _quote_field(quote, 'text'))
-    if m:
+    if m and valid_topic(m.group(1)):
         return m.group(1)
     for name in ('override_sender_name', 'author_display_name'):
         sender = _quote_field(quote, name).strip().lstrip('~').strip()
@@ -2486,11 +2916,19 @@ def on_new_message(bot, accid, event):
         
 
     text = (msg.text or "").strip()
-    
+    if text.startswith('/'):
+        # Commands have their own handlers (and their own per-user limit); this one only does greeting
+        _greet_new_user(bot, accid, msg)
+        return
+
+    # One user cannot make the bot publish, subscribe or reply without bound (replies outrank notifications)
+    if not _hit(f"chataction:{accid}:{msg.from_id}", CHAT_ACTION_RATE_MAX):
+        return
+
     # 1. URL detection for subscription (e.g. https://ntfy.gluek.info/topic)
     bot_url = database.get_config("bot_url") or "https://ntfy.gluek.info"
     base_url = bot_url.rstrip('/')
-    
+
     if text.startswith(base_url + "/"):
         topic = text[len(base_url)+1:].strip()
         # Use the same topic rule as HTTP publishing and /sub
@@ -2515,92 +2953,50 @@ def on_new_message(bot, accid, event):
         bot.logger.error(f"Error in reply-to-notification check: {e}")
 
     # 3. Detect new users in private chats and send welcome
+    _greet_new_user(bot, accid, msg)
+
+
+def _greet_new_user(bot, accid, msg):
     try:
+        greeted_key = f"greeted_{msg.from_id}"
+        if database.get_config(greeted_key):
+            return  # the common case: one read, no RPC
         chat_info = bot.rpc.get_basic_chat_info(accid, msg.chat_id)
-        
-        # Safe check for chat type
-        is_private = False
-        if isinstance(chat_info, dict):
-            is_private = (chat_info.get("type") == 1)
-        else:
-            is_private = (getattr(chat_info, "type", 1) == 1)
-            
-        if is_private:
-            greeted_key = f"greeted_{msg.from_id}"
-            if not database.get_config(greeted_key):
-                bot.logger.info(f"New user detected, sending welcome to chat {msg.chat_id}")
-                help_text = get_help_text(bot, accid, msg.from_id)
-                _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=help_text))
-                database.set_config(greeted_key, "1")
+        # chat_kind reads the current chat type as well as the legacy numeric one
+        if chat_kind(chat_info) == "single":
+            bot.logger.info(f"New user detected, sending welcome to chat {msg.chat_id}")
+            help_text = get_help_text(bot, accid, msg.from_id)
+            _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=help_text))
+            database.set_config(greeted_key, "1")
     except Exception as e:
         bot.logger.error(f"Error in greeting check: {e}")
 
 def _publish_from_chat(bot, accid, topic, message, sender_chat_id, title=""):
     """Publish a message to a topic from a Delta Chat command/reply.
-    Saves to DB, pushes to Pub/Sub listeners, and broadcasts to all subscribers.
+    Saves to DB, pushes to Pub/Sub listeners, and broadcasts to all subscribers (same path as HTTP).
     """
     if not _hit(f"topic:{topic}", TOPIC_RATE_MAX):
         _dc_send_msg_with_stats(bot, accid, sender_chat_id, MsgData(text="Topic rate limit exceeded. Try again later."))
         return False
-    priority_int = 3
-    priority_raw = "3"
-    tags_raw = ""
-    click_raw = ""
-
-    # Save to database
-    database.add_notification(topic, title, message, priority_int)
-
-    # Pub/Sub push for JSON streaming clients
-    msg_payload = {
-        "id": f"ntfy-{int(time.time()*1000)}",
-        "time": int(time.time()),
-        "event": "message",
-        "topic": topic,
-        "message": message
-    }
-    if title:
-        msg_payload["title"] = title
-        
-    push_to_listeners(topic, msg_payload)
-
-    # Broadcast to all subscribers
+    title = clip_bytes(title, MAX_TITLE_BYTES)
+    message = clip_message(message)
     subscribers = database.get_subscribers(topic)
-    gone_chats = []
-    if subscribers and dc_bot_instance and dc_accid is not None:
-        account_ids = dc_bot_instance.rpc.get_all_account_ids()
-        for dc_chat_id in subscribers:
-            # Skip the sender's chat to avoid echo
-            if dc_chat_id == sender_chat_id:
-                continue
-
-            success = False
-            gone = bool(account_ids)
-            for acc_id in account_ids:
-                try:
-                    chat_info = dc_bot_instance.rpc.get_basic_chat_info(acc_id, dc_chat_id)
-                    gone = False  # the chat exists; a later send error must not drop it
-                    is_private, topic_sender = notification_style(chat_info)
-                except Exception as e:
-                    gone = gone and _chat_gone(e)
-                    continue
-
-                try:
-                    formatted_msg = format_notification(title, message, priority_raw, tags_raw, click_raw, topic, is_private)
-                    msg_data = MsgData(text=formatted_msg)
-                    if topic_sender:
-                        msg_data.override_sender_name = f"#{topic}"
-                    queue_notification(acc_id, dc_chat_id, msg_data, outbox_priority(priority_int), topic)
-                    success = True
-                    break
-                except Exception as e:
-                    logger.error(f"_publish_from_chat: failed to send to {dc_chat_id} on {acc_id}: {e}")
-                    break
-
-            if not success:
-                logger.warning(f"_publish_from_chat: could not find chat {dc_chat_id} on any account.")
-                if gone:
-                    gone_chats.append(dc_chat_id)
-        _forget_gone_channels(gone_chats)
+    source = f"chat:{accid}:{sender_chat_id}"
+    if not dc_outbox.admit(len(subscribers), PRIO_NORMAL, source=source, topic=topic):
+        _dc_send_msg_with_stats(bot, accid, sender_chat_id, MsgData(text="Notification backlog full. Try again later."))
+        return False
+    # The sender's own chat is skipped to avoid an echo
+    database.add_notification(topic, title, message, 3)
+    payload = {"id": f"ntfy-{int(time.time()*1000)}", "time": int(time.time()), "event": "message",
+               "topic": topic, "message": message}
+    if title:
+        payload["title"] = title
+    push_to_listeners(topic, payload)
+    _sends, refused = fan_out(topic, subscribers, title, message, "3", "", "", PRIO_NORMAL,
+                              source=source, skip_chat=sender_chat_id)
+    if refused:
+        _dc_send_msg_with_stats(bot, accid, sender_chat_id, MsgData(text="Notification backlog full: not everyone received it."))
+        return False
 
 
 @dc_cli.on(events.NewMessage(command="/send"))
@@ -2727,12 +3123,19 @@ def newchannel_command(bot, accid, event):
     if not owner:
         _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=NO_FINGERPRINT_TEXT))
         return
-    if (database.count_channels_by_owner(owner) >= CHANNELS_MAX_PER_USER
-            and not _is_dc_admin(bot, accid, msg.from_id)):
-        _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=
-            f"❌ You already have {CHANNELS_MAX_PER_USER} channels. Delete one with /ntfychanneldel <topic> first."))
+    # The admin check costs an RPC, so it is only made once a limit is reached (the admin has none)
+    # A new chatmail account is free and has a new key, so per-key limits alone do not bound this
+    own, total = database.channel_counts(owner)
+    over_user = own >= CHANNELS_MAX_PER_USER
+    over_total = bool(CHANNELS_MAX_TOTAL) and total >= CHANNELS_MAX_TOTAL
+    if (over_user or over_total) and not _is_dc_admin(bot, accid, msg.from_id):
+        if over_user:
+            text = f"❌ You already have {CHANNELS_MAX_PER_USER} channels. Delete one with /ntfychanneldel <topic> first."
+        else:
+            text = "❌ This bot has reached its limit of channels. Try again later."
+        _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=text))
         return
-    if not _hit(f"newchannel:{owner}", NEWCHANNEL_RATE_MAX):
+    if not _hit(f"newchannel:{owner}", NEWCHANNEL_RATE_MAX) or not _hit("newchannel:all", NEWCHANNEL_RATE_GLOBAL):
         _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ Too many new channels. Try again in a minute."))
         return
 
@@ -2890,6 +3293,7 @@ def rmaccount_command(bot, accid, event):
         else:
             bot.rpc.delete_account(target_aid)
         clear_index_cache()
+        forget_chat_route()  # chat ids are per account: routes through the removed account are void
         _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=f"✅ Account {target_aid} has been successfully deleted."))
     except Exception as e:
         _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=f"❌ Failed to delete account {target_aid}: {e}"))
@@ -2918,6 +3322,7 @@ def unsub_command(bot, accid, event):
         return
         
     if database.unsubscribe(msg.chat_id, topic):
+        forget_chat_route(msg.chat_id)
         react_or_reply(bot, accid, msg, "🔕", topic, f"✅ Unsubscribed from '{topic}'")
     else:
         react_or_reply(bot, accid, msg, "ℹ️", topic, f"ℹ️ You were not subscribed to '{topic}'")
@@ -2966,8 +3371,11 @@ def _dc_send_msg_with_stats(bot, accid, chat_id, msg_data, priority=PRIO_REPLY):
     Returns the msg_id when it was sent right away (outbox not started, as in tests; a failure
     is raised then), else None: the message is queued and goes out in its turn."""
     fut = dc_outbox.submit(lambda: bot.rpc.send_msg(accid, chat_id, msg_data), priority=priority,
-                           label=f"message to chat {chat_id}")
+                           label=f"message to chat {chat_id}", source=f"chat:{accid}:{chat_id}")
     if fut.done():
+        if isinstance(fut.exception(), OutboxFull):
+            log_throttled(logging.WARNING, "reply-dropped", "Reply to chat %s dropped: the outbox is full", chat_id)
+            return None
         return fut.result()
     return None
 

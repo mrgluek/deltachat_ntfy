@@ -33,6 +33,7 @@ except ImportError:
 
 import database
 import bot
+import fakes
 
 GONE = Exception("{'code': -1, 'message': 'Failed loading chat Chat#42 from database: Query returned no rows'}")
 
@@ -43,6 +44,7 @@ class DbCase(unittest.TestCase):
         database.DB_PATH = TEST_DB
         database.init_db()
         bot._rate_limits.clear()
+        bot.forget_chat_route()
 
     def tearDown(self):
         database.DB_PATH = self.orig_db_path
@@ -355,6 +357,9 @@ class TestNewChannelCommand(FingerprintCase):
         for i in range(500):  # other users' channels and subscriptions must not add work
             database.add_channel(5000 + i, f"o{i}", "O", str(i + 100), 1, "x")
             database.subscribe(9000 + i, f"s{i}")
+        patcher = patch.object(bot, "CHANNELS_MAX_TOTAL", 100000)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         b = make_bot()
         self.is_admin.side_effect = AssertionError("no admin check below the limit")
         real_connect = database._connect
@@ -568,7 +573,7 @@ class TestChannelFanOut(DbCase):
         req.query = {}
         req.match_info = {"topic": "alerts"}
         req.path = "/alerts"
-        req.read = AsyncMock(return_value=b"hello")
+        fakes.set_body(req, b"hello")
         with patch.object(bot, "AUTH_TOKEN", None):
             asyncio.run(bot.handle_ntfy_post(req))
         msg_data = self.queue.call_args[0][2]
@@ -600,7 +605,7 @@ class TestChannelFanOut(DbCase):
         req.query = {}
         req.match_info = {"topic": "alerts"}
         req.path = "/alerts"
-        req.read = AsyncMock(return_value=b"hello")
+        fakes.set_body(req, b"hello")
         with patch.object(bot, "AUTH_TOKEN", None), patch("builtins.open", MagicMock()):
             asyncio.run(bot.handle_ntfy_post(req))
         self.assertIsNotNone(database.get_channel_by_topic("alerts"))
@@ -651,7 +656,7 @@ class TestChannelFanOut(DbCase):
         req.query = {}
         req.match_info = {"topic": "alerts"}
         req.path = "/alerts"
-        req.read = AsyncMock(return_value=b"hello")
+        fakes.set_body(req, b"hello")
         with patch.object(bot, "AUTH_TOKEN", None):
             resp = asyncio.run(bot.handle_ntfy_post(req))
         self.assertEqual(resp.status, 200)
@@ -694,7 +699,7 @@ class TestChatKindInPublishers(DbCase):
         req.query = {}
         req.match_info = {"topic": "alerts"}
         req.path = "/alerts"
-        req.read = AsyncMock(return_value=b"hello")
+        fakes.set_body(req, b"hello")
         with patch.object(bot, "AUTH_TOKEN", None):
             asyncio.run(bot.handle_ntfy_post(req))
         return "alerts"

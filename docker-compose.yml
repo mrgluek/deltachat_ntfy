@@ -2,6 +2,11 @@ services:
   ntfy_bot:
     container_name: deltachat_ntfy_bot
     build: .
+    # Unprivileged uid; ./data must belong to it (chown -R 10001:10001 data, see CHANGELOG 1.8.0)
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
     security_opt:
       - no-new-privileges:true
     init: true
@@ -11,16 +16,49 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
+    tmpfs:
+      # Attachments wait here for their sends (200 MB budget in the bot) before the core copies them
+      - /tmp:size=300m,mode=1777
+      - /home/ntfy:size=16m,uid=10001,gid=10001,mode=0700
     volumes:
       - ./data:/app/data
-      - ./data/ntfybot:/root/.config/ntfybot
+      - ./data/ntfybot:/home/ntfy/.config/ntfybot
     ports:
       - "127.0.0.1:8080:8080"
+    # Every setting the bot reads must be listed here, or it never reaches the container.
+    # An empty value means the default (the defaults live in the code; see README).
     environment:
       - PORT=8080
       - DC_DB_DIR=/app/data
       - DB_PATH=/app/data/ntfy.db
       - AUTH_TOKEN=${AUTH_TOKEN:-} # Can be set in a local .env file
+      - TRUSTED_PROXIES=${TRUSTED_PROXIES:-}
+      - RATE_LIMIT_MAX=${RATE_LIMIT_MAX:-}
+      - TOPIC_RATE_MAX=${TOPIC_RATE_MAX:-}
+      - MAX_STREAMS_PER_IP=${MAX_STREAMS_PER_IP:-}
+      - MAX_STREAMS_TOTAL=${MAX_STREAMS_TOTAL:-}
+      - OUTBOX_MAX_QUEUED=${OUTBOX_MAX_QUEUED:-}
+      - OUTBOX_MAX_PER_SOURCE=${OUTBOX_MAX_PER_SOURCE:-}
+      - OUTBOX_MAX_PER_TOPIC=${OUTBOX_MAX_PER_TOPIC:-}
+      - URGENT_PER_IP_PER_MIN=${URGENT_PER_IP_PER_MIN:-}
+      - MAX_MESSAGE_BYTES=${MAX_MESSAGE_BYTES:-}
+      - MAX_UPLOAD_BYTES=${MAX_UPLOAD_BYTES:-}
+      - ATTACH_URL_ENABLED=${ATTACH_URL_ENABLED:-}
+      - ATTACH_URL_MAX_BYTES=${ATTACH_URL_MAX_BYTES:-}
+      - ATTACH_PER_IP_PER_MIN=${ATTACH_PER_IP_PER_MIN:-}
+      - ATTACH_CONCURRENCY=${ATTACH_CONCURRENCY:-}
+      - ATTACH_BYTES_PER_IP_HOUR=${ATTACH_BYTES_PER_IP_HOUR:-}
+      - ATTACH_BYTES_PER_TOPIC_HOUR=${ATTACH_BYTES_PER_TOPIC_HOUR:-}
+      - ATTACH_BYTES_PER_HOUR=${ATTACH_BYTES_PER_HOUR:-}
+      - MAX_IMAGE_PIXELS=${MAX_IMAGE_PIXELS:-}
+      - BLOB_DIR_WARN_MB=${BLOB_DIR_WARN_MB:-}
+      - ALLOW_PRIVATE_NETWORKS=${ALLOW_PRIVATE_NETWORKS:-}
+      - CHANNELS_MAX_PER_USER=${CHANNELS_MAX_PER_USER:-}
+      - CHANNELS_MAX_TOTAL=${CHANNELS_MAX_TOTAL:-}
+      - NEWCHANNEL_RATE_GLOBAL=${NEWCHANNEL_RATE_GLOBAL:-}
+      - COMMAND_RATE_MAX=${COMMAND_RATE_MAX:-}
+      - DISPLAY_NAME=${DISPLAY_NAME:-}
+      - STATUS_TEXT=${STATUS_TEXT:-}
     deploy:
       resources:
         limits:

@@ -3,6 +3,7 @@ import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import bot
+import fakes
 
 
 def request(remote='203.0.113.1', headers=None, query=None):
@@ -11,7 +12,7 @@ def request(remote='203.0.113.1', headers=None, query=None):
     req.query = query or {}
     req.match_info = {'topic': 'limits'}
     req.path = '/limits'
-    req.read = AsyncMock(return_value=b'hello')
+    fakes.set_body(req, b'hello')
     return req
 
 
@@ -142,6 +143,7 @@ class TestPublisherLimits(unittest.TestCase):
         from test_outbox import queued
         self.ob = queued(burst=1000)
         bot._rate_limits.clear()
+        bot.forget_chat_route()
         self.patchers = [patch.object(bot, 'dc_outbox', self.ob),
                          patch.object(bot, 'dc_bot_instance', MagicMock()),
                          patch.object(bot, 'dc_accid', 1),
@@ -223,11 +225,14 @@ class TestPublisherLimits(unittest.TestCase):
 
         response = MagicMock(status=200)
         response.content.iter_chunked = chunks
+        response.content_length = None
         session = MagicMock()
         session.get.return_value.__aenter__ = AsyncMock(return_value=response)
+        session.get.return_value.__aexit__ = AsyncMock(return_value=False)
         client = MagicMock()
         client.__aenter__ = AsyncMock(return_value=session)
-        with patch('bot.aiohttp.ClientSession', return_value=client), patch('bot.is_safe_url', return_value=(True, 'OK')), patch('bot.create_attachment_file', side_effect=capture):
+        client.__aexit__ = AsyncMock(return_value=False)
+        with patch('bot.netguard.guarded_session', return_value=client), patch('bot.create_attachment_file', side_effect=capture):
             self.assertEqual(self.post({'Attach': 'https://example.com/a'}).status, 200)
         self.assertTrue(files[0].closed)
         self.assertFalse(os.path.exists(os.path.dirname(files[0].name)))
