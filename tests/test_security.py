@@ -72,6 +72,7 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import database
 import bot
+import fakes
 
 if hasattr(bot, "web"):
     if not hasattr(bot.web, "json_response") or isinstance(bot.web.json_response, MagicMock):
@@ -185,7 +186,7 @@ class TestSecurity(unittest.TestCase):
         req.path = "/alerts"
 
         async def _test():
-            req.read = AsyncMock(return_value=b"Server alert")
+            fakes.set_body(req, b"Server alert")
             resp = await bot.handle_ntfy_post(req)
             self.assertEqual(resp.status, 200)
 
@@ -216,7 +217,7 @@ class TestSecurity(unittest.TestCase):
             bot.is_rate_limited("203.0.113.99")
 
         async def _test():
-            req.read = AsyncMock(return_value=b"msg")
+            fakes.set_body(req, b"msg")
             resp = await bot.handle_ntfy_post(req)
             self.assertEqual(resp.status, 429)
             self.assertEqual(resp.headers.get("Retry-After"), "60")
@@ -227,7 +228,7 @@ class TestSecurity(unittest.TestCase):
         """Verify that web.Application restricts request bodies to avoid OOM DoS."""
         # Check source code to ensure client_max_size is explicitly provided
         import inspect
-        src = inspect.getsource(bot._run_web_server)
+        src = inspect.getsource(bot.build_app)
         self.assertIn("client_max_size", src)
 
 class TestBodyDecoding(unittest.TestCase):
@@ -267,7 +268,7 @@ class TestBodyDecoding(unittest.TestCase):
         req.headers = {"X-Forwarded-For": "203.0.113.50", "Content-Type": content_type, **(headers or {})}
         req.query = {}
         req.path = "/alerts"
-        req.read = AsyncMock(return_value=raw)
+        fakes.set_body(req, raw)
         with patch("bot.database.add_notification") as add, \
              patch("bot.database.get_subscribers", return_value=[]):
             resp = asyncio.run(bot.handle_ntfy_post(req))

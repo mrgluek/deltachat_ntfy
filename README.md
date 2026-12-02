@@ -84,7 +84,7 @@ The bot supports the following `ntfy` Priority values:
   - **External URL**: Use `Attach: http://...` to have the bot download and send a file to the chat. Images (jpg, png, webp, gif) are sent as pictures, other files as attachments. The file keeps its real name (`Filename` header, else the name in the URL).
   - **Direct Upload**: Use `curl -T file.jpg -H 'Filename: file.jpg'` to upload a file directly as the message body.
 - **Any Text Encoding 🔤**: Message bodies (plain text and JSON) and the Title/Tags headers are accepted in any encoding. The bot uses the `charset` from `Content-Type` if given, otherwise tries UTF-8 and then Windows-1251 (what Windows PowerShell 5.1 `Invoke-RestMethod` sends without a charset); undecodable bytes become `�` instead of failing the request.
-- **Paced Sending (relay send limit) 🚦**: chatmail relays accept 60 messages a minute per sender (burst 10) and answer `450 Too much mail` above that, after which everything is late for minutes. A notification goes to every chat subscribed to its topic, so bursts multiply. All messages go through one queue (`outbox.py`): at most 50 a minute with bursts of 5, sent by priority - notifications with `Priority` 4-5 first, then command replies, then priority 3 (default), then 1-2 and the daily stats; same priority in arrival order, so a topic's notifications keep their order. Nothing is dropped. The HTTP request returns as soon as the notification is queued; attachments are kept until their last send. A backlog of 20+ messages is logged once a minute.
+- **Paced Sending (relay send limit) 🚦**: chatmail relays accept 60 messages a minute per sender (burst 10) and answer `450 Too much mail` above that, after which everything is late for minutes. A notification goes to every chat subscribed to its topic, so bursts multiply. All messages go through one queue (`outbox.py`): at most 50 a minute with bursts of 5, sent by priority - notifications with `Priority` 4-5 first, then command replies, then priority 3 (default), then 1-2 and the daily stats; same priority in arrival order, so a topic's notifications keep their order. Nothing is dropped silently: a notification that does not fit gets a 503. Within a priority the queue serves publishers in turn (one per client IP), and urgent jobs and replies yield to normal ones after 3 in a row. The HTTP request returns as soon as the notification is queued; attachments are kept until their last send. A backlog of 20+ messages is logged once a minute.
 - **Channels 📣**: `/newchannel "Server alerts"` creates a Delta Chat channel (a read-only broadcast chat) and subscribes it to a topic, so everyone who joins through the invite link gets the topic's notifications. Give the topic as a second argument (`/newchannel "Server alerts" srv-alerts`); without it the bot uses the name if it is a valid, unused topic (then the topic is public, since anyone who sees the channel name knows it), else a random 12-character topic such as `twniAE9eNajd`. A name with spaces must be quoted; `/newchannel Server alerts` without quotes is refused. An explicit topic that already has a channel or subscribers is refused. The reply has the join link, the topic, and how to post (`/send <topic> **title** message` or an HTTP POST to `<bot url>/<topic>`). **The topic name works as the publish password**: anyone who knows it can post to the channel and read its history on the topic web page, so keep it private. Notifications in a channel do not show the topic. Channel members cannot post in the channel itself; to reply to a channel's notifications, `/sub <topic>` in a private chat or group and reply there. Each user can have up to `CHANNELS_MAX_PER_USER` channels (the admin has no limit). A user is identified by their key fingerprint, so the same person owns the same channels on every bot account; if the bot cannot read the fingerprint yet, it asks you to write once more in the private chat. `/ntfychannels` lists your own channels; `/ntfychanneldel <topic>` deletes one (the creator or the admin). If a channel's chat no longer exists, the bot forgets the channel the next time it publishes to its topic.
 - **Group Support 👥**: Add the bot to any group and use `/sub <topic>` inside the group. The bot will appear to send messages on behalf of the topic (e.g., as `#topic`) using the `override_sender_name` feature. Reply to a notification (in a private chat or a group) to post your reply back to its topic; the bot confirms with a reaction ("📋 topic") on your message instead of a separate reply (`/send` too). `/sub` and `/unsub` also answer with a reaction ("✅ topic", "🔕 topic", "ℹ️ topic" if nothing changed); if a reaction cannot be sent, the bot replies with text.
 
@@ -132,6 +132,7 @@ Configure the admin on the server (or do it later inside the bot chat with the `
 
 ```bash
 docker compose run --rm ntfy_bot python set_admin.py --email admin@example.com
+# the fingerprint is what makes an admin; an address alone grants nothing
 docker compose run --rm ntfy_bot python set_admin.py --fingerprint 1234ABCD1234ABCD1234ABCD1234ABCD1234ABCD
 ```
 
@@ -159,6 +160,9 @@ You can also manage transports directly in Delta Chat using `/addtransport` and 
 | `STATUS_TEXT` | Custom bio/status description for the Delta Chat bot profile. | `A Delta Chat bot that emulates a ntfy.sh backend...` |
 | `PORT` | Web server port for HTTP API and web dashboard. | `8080` |
 | `DB_PATH` | Path to SQLite database file. | `ntfy.db` |
+| `ALLOW_PRIVATE_NETWORKS` | `1` lets `Attach` download from private and internal addresses (off by default; see Attachments below). | *(empty: off)* |
+
+Docker Compose passes every setting in this README to the container (`docker-compose.yml`, `environment:`); put them in a `.env` file next to it. An empty value means the default.
 
 ### Limits
 
@@ -171,10 +175,33 @@ You can also manage transports directly in Delta Chat using `/addtransport` and 
 | `MAX_STREAMS_PER_IP` | Open JSON streams per client IP | `10` |
 | `MAX_STREAMS_TOTAL` | Open JSON streams across all clients | `500` |
 | `OUTBOX_MAX_QUEUED` | Waiting notification jobs; HTTP fan-out exceeding this backlog returns 503 | `300` |
+| `OUTBOX_MAX_PER_SOURCE` | Waiting jobs of one publisher (client IP); a POST that would exceed it returns 503 | `100` |
+| `OUTBOX_MAX_PER_TOPIC` | Waiting jobs of one topic | `150` |
+| `URGENT_PER_IP_PER_MIN` | Anonymous priority 4-5 posts per client IP per minute that keep urgent send priority | `10` |
+| `MAX_MESSAGE_BYTES` | Notification text, cut to this size (ntfy uses 4,096); title, tags and click are cut to 250, 250 and 2,048 bytes; a text body above 64 KB gets 413 | `4096` |
+| `MAX_UPLOAD_BYTES` | One uploaded file (`Filename` header); more gets 413 | `5242880` |
+| `ATTACH_URL_ENABLED` | `0` ignores the `Attach` header (the URL is still forwarded as text to stream clients) | `1` |
+| `ATTACH_URL_MAX_BYTES` | One file downloaded for `Attach` | `5242880` |
+| `ATTACH_PER_IP_PER_MIN` | `Attach` downloads started per client IP per minute (more: 429) | `5` |
+| `ATTACH_CONCURRENCY` | Downloads at once (all busy: 503) | `3` |
+| `ATTACH_BYTES_PER_IP_HOUR` | Attachment bytes (uploads and downloads) per client IP per hour; more gets 429 | `31457280` |
+| `ATTACH_BYTES_PER_TOPIC_HOUR` | Attachment bytes per topic per hour | `52428800` |
+| `ATTACH_BYTES_PER_HOUR` | Attachment bytes for all publishers together per hour | `157286400` |
+| `MAX_IMAGE_PIXELS` | An image file with more pixels (by its header) is sent as a plain file, not as a picture | `25000000` |
+| `BLOB_DIR_WARN_MB` | Warn in the log (hourly check) when the core's data directory grows past this; `0` off | `1024` |
+| `CHANNELS_MAX_TOTAL` | Channels of all users together (the admin is exempt); also at most `NEWCHANNEL_RATE_GLOBAL` new channels per minute in total | `500` |
+| `NEWCHANNEL_RATE_GLOBAL` | New channels per minute, all users together | `10` |
+| `COMMAND_RATE_MAX` | Commands per Delta Chat user per minute; above it the bot stays silent. Replies that publish or subscribe (quote replies, topic links) have their own limit of 20 a minute | `10` |
 
 IPv6 clients share a /64 bucket. Rate-limit memory is capped at 50,000 keys. Web views allow 120 requests/minute and JSON endpoints allow 60 connection attempts/minute per IP; `poll=1` uses no open-stream slot. Each stream buffers at most 100 events; a full queue sends a close event, and a write taking over 10 seconds ends the stream.
 
-Normal and low-priority outbox jobs also have caps of 250 and 100 respectively. Command replies and urgent jobs remain admissible. Anonymous priority 4–5 notifications above five per topic per minute are delivered at normal queue priority while retaining their displayed priority; a valid `AUTH_TOKEN` exempts publishers from demotion. Temporary attachments share a 200 MB disk budget and are removed after their last send, including failed sends. Overloaded publications return 503 with `Retry-After: 60`; open-stream limits return 429 with `Retry-After: 30`.
+Outbox jobs also have class caps: 100 urgent, 100 replies, 250 normal and 100 low; one chat can have 10 replies waiting. Anonymous priority 4–5 notifications above five per topic per minute are delivered at normal queue priority while retaining their displayed priority; a valid `AUTH_TOKEN` exempts publishers from demotion. Temporary attachments share a 200 MB disk budget and are removed after their last send, including failed sends. Overloaded publications return 503 with `Retry-After: 60`; open-stream limits return 429 with `Retry-After: 30`.
+
+**Publishing without a token** (`AUTH_TOKEN` empty, the default) stays open to everyone; abuse is limited instead. The send queue serves publishers in turn (by client IP), so one publisher with many subscribers cannot delay the others, and a POST that does not fit gets `503 Retry-After: 60` rather than a `200` for a notification that was dropped. Urgent jobs and command replies may take at most 3 sends in a row while normal notifications wait.
+
+**Behind a reverse proxy**: the bot reads `X-Forwarded-For` (else `X-Real-IP`) only when the TCP peer is in `TRUSTED_PROXIES`, from the right. The proxy must set it to the client address, or all clients share one limit bucket (the bot logs a warning once per proxy address then). With Docker the peer is the bridge gateway (172.x), which the default list trusts; with nginx add `proxy_set_header X-Forwarded-For $remote_addr;`, Caddy's `reverse_proxy` does it itself. Do not log query strings in the proxy for this site: `?auth=` carries the token (use the `Authorization` header instead).
+
+**Attachments**: `Attach` downloads only from public addresses: the name is resolved once, the answer is checked (private, loopback, link-local, CGNAT, Docker and other reserved ranges, IPv6 and addresses embedded in IPv6 included) and the connection is made to that answer; redirects are not followed. Files are limited by size, by time (15 s) and by hourly byte budgets; nothing is downloaded when the topic has no subscribers. Uploaded or downloaded image files whose header declares more than `MAX_IMAGE_PIXELS` are sent as files.
 
 Caddy must not be given `trusted_proxies` unless the bot's `TRUSTED_PROXIES` matches that proxy chain. Untrusted peers' forwarded headers are ignored. Set these variables in the bot process or container environment; Docker Compose users can add them through a local override file.
 
@@ -188,6 +215,8 @@ Caddy must not be given `trusted_proxies` unless the bot's `TRUSTED_PROXIES` mat
 4. Message the bot in Delta Chat and use `/initadmin` to claim ownership.
 
 ### Updating and Releases
+
+The container runs as uid 10001 with a read-only root filesystem and no capabilities. `./data` must belong to that uid; once, before the first deploy of 1.8.0: stop the bot, `chown -R 10001:10001 data`, then `./update.sh` (it refuses to deploy otherwise and changes nothing).
 
 Run `./update.sh` (e.g. from cron) to deploy the newest release: the highest `vX.Y.Z` tag, from GitHub or, when GitHub is unreachable, from the Forgejo mirror; `-f` rebuilds the container without changes. Commits on `main` that are not released yet are not deployed. In `.env.local`, `UPDATE_REF=v1.4.0` stays on that release (to roll back; remove it to follow new releases again), `UPDATE_REF=main` follows the branch, and `MONITOR_URL` pings a healthcheck on start, success and failure.
 

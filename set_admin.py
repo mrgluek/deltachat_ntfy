@@ -30,6 +30,9 @@ def main():
     if args.email:
         database.set_config("admin_dc_email", args.email)
         print(f"✅ Admin email set to: {args.email}")
+        if not args.fingerprint:
+            print("⚠️  An address alone does not make an admin (it can be forged): also set --fingerprint "
+                  "(40 hex characters of the admin's key).")
 
     if args.fingerprint:
         fp = args.fingerprint.strip().upper()

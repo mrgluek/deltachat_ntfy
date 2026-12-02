@@ -86,6 +86,14 @@ if [ "$LOCAL" != "$REMOTE" ] || [ "$FORCE" = true ]; then
     else
         echo "🆕 Deploying $WHAT..."
     fi
+    # Since 1.8.0 the container runs as uid 10001, which must own ./data. Checked before anything is
+    # changed, so a missing chown leaves the running bot and this checkout as they were.
+    if [ -d data ] && git cat-file -e "$REMOTE:docker-entrypoint.sh" 2>/dev/null; then
+        WRONG_OWNER=$(find data ! -uid 10001 -print -quit 2>/dev/null)
+        if [ -n "$WRONG_OWNER" ]; then
+            fail "$WRONG_OWNER is not owned by uid 10001, this release runs as 10001. Stop the bot, run 'chown -R 10001:10001 data', then run ./update.sh again (see CHANGELOG 1.8.0)."
+        fi
+    fi
     git reset --hard "$REMOTE"
     docker compose up -d --build
     docker image prune -f

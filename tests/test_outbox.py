@@ -12,6 +12,7 @@ os.environ.setdefault("DB_PATH", TEST_DB)
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import bot
+import fakes
 import outbox
 from outbox import Outbox, PRIO_URGENT, PRIO_REPLY, PRIO_NORMAL, PRIO_LOW
 
@@ -35,7 +36,7 @@ def drain(ob):
     sent = []
     while True:
         with ob._cond:
-            while ob._heap and ob._heap[0][2].done:
+            while ob._heap and ob._heap[0][3].done:
                 ob._heap.pop(0)
             if not ob._heap:
                 return sent
@@ -86,6 +87,8 @@ class TestOutbox(unittest.TestCase):
 class TestNotificationsQueued(unittest.TestCase):
     def setUp(self):
         self.ob = queued()
+        bot.forget_chat_route()
+        bot._rate_limits.clear()
         self.saved = (bot.dc_bot_instance, bot.dc_accid)
         bot.dc_bot_instance = MagicMock()
         bot.dc_bot_instance.rpc.get_all_account_ids.return_value = [1]
@@ -104,7 +107,7 @@ class TestNotificationsQueued(unittest.TestCase):
         req.headers = {"X-Forwarded-For": "203.0.113.51", "Content-Type": "", **headers}
         req.query = {}
         req.path = "/alerts"
-        req.read = AsyncMock(return_value=raw)
+        fakes.set_body(req, raw)
         with patch("bot.database.add_notification"), patch("bot.database.get_subscribers", return_value=[11, 12]):
             return asyncio.run(bot.handle_ntfy_post(req))
 
@@ -120,16 +123,16 @@ class TestNotificationsQueued(unittest.TestCase):
         resp = self._post(b"disk full", {"Priority": "5"})
         self.assertEqual(resp.status, 200)
         self.assertEqual(self.ob.waiting(), {"urgent": 2, "reply": 1})
-        self.assertEqual(drain(self.ob), ["#alerts to chat 11", "#alerts to chat 12", "message to chat 99"])
+        self.assertEqual(drain(self.ob), [f"{bot.topic_tag('alerts')} to chat 11", f"{bot.topic_tag('alerts')} to chat 12", "message to chat 99"])
         self.assertEqual(bot.dc_bot_instance.rpc.send_msg.call_count, 2)
 
     def test_attachment_kept_until_last_send(self):
         queued_data = []
         real = bot.queue_notification
 
-        def spy(acc_id, chat_id, msg_data, priority, topic):
+        def spy(acc_id, chat_id, msg_data, priority, topic, **kw):
             queued_data.append(msg_data)
-            return real(acc_id, chat_id, msg_data, priority, topic)
+            return real(acc_id, chat_id, msg_data, priority, topic, **kw)
         with patch.object(bot, "queue_notification", side_effect=spy):
             self._post(b"\x89PNG fake image", {"Filename": "graph.png"})
         file_path = queued_data[0].file
@@ -144,9 +147,9 @@ class TestNotificationsQueued(unittest.TestCase):
         queued_data = []
         real = bot.queue_notification
 
-        def spy(acc_id, chat_id, msg_data, priority, topic):
+        def spy(acc_id, chat_id, msg_data, priority, topic, **kw):
             queued_data.append(msg_data)
-            return real(acc_id, chat_id, msg_data, priority, topic)
+            return real(acc_id, chat_id, msg_data, priority, topic, **kw)
         with patch.object(bot, "queue_notification", side_effect=spy):
             self._post(b"\x89PNG fake", {"Filename": "graph.png", "Message": "Caption here"})
         self.assertIn("Caption here", queued_data[0].text)

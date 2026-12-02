@@ -1,3 +1,4 @@
+import collections
 import os
 import sqlite3
 import threading
@@ -5,6 +6,29 @@ import time
 
 DB_PATH = os.getenv("DB_PATH", "ntfy.db")
 _lock = threading.Lock()
+
+# What is shown or streamed from history is cut to the same sizes publishers are limited to, so rows
+# stored before the limits existed cannot blow up a page or a stream.
+SHOWN_TITLE_CHARS = 250
+SHOWN_MESSAGE_CHARS = 4096
+HISTORY_MAX_ROWS = 1000
+
+# Subscribers per topic, kept in memory: a publication reads them once per POST, and they change only
+# through the functions below, which drop the entries they touch. Single process, so no stale reads.
+SUBSCRIBERS_CACHE_MAX = 2048
+_subscribers_cache = collections.OrderedDict()
+_cache_lock = threading.Lock()
+_cache_version = 0  # bumped by every change, so a read that raced a change is not cached
+
+
+def _forget_subscribers(*topics):
+    global _cache_version
+    with _cache_lock:
+        _cache_version += 1
+        if not topics:
+            _subscribers_cache.clear()
+        for topic in topics:
+            _subscribers_cache.pop(topic, None)
 
 def _connect(timeout: float = 10.0) -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH, timeout=timeout)
@@ -85,6 +109,7 @@ def init_db():
             conn.commit()
         finally:
             conn.close()
+    _forget_subscribers()
 
 def set_config(key: str, value: str):
     with _lock:
@@ -120,6 +145,7 @@ def subscribe(dc_chat_id: int, topic: str) -> bool:
             return False
         finally:
             conn.close()
+            _forget_subscribers(topic)
 
 def unsubscribe(dc_chat_id: int, topic: str) -> bool:
     """Unsubscribe a chat from a topic. Returns True if unsubscribed, False if wasn't subscribed."""
@@ -133,6 +159,7 @@ def unsubscribe(dc_chat_id: int, topic: str) -> bool:
             return deleted
         finally:
             conn.close()
+            _forget_subscribers(topic)
 
 def get_subscriptions(dc_chat_id: int) -> list[str]:
     """Get all topics a chat is subscribed to."""
@@ -147,16 +174,27 @@ def get_subscriptions(dc_chat_id: int) -> list[str]:
             conn.close()
 
 def get_subscribers(topic: str) -> list[int]:
-    """Get all chats subscribed to a topic."""
+    """Get all chats subscribed to a topic (a database read only on a cache miss)."""
+    with _cache_lock:
+        cached = _subscribers_cache.get(topic)
+        if cached is not None:
+            _subscribers_cache.move_to_end(topic)
+            return list(cached)
+        version = _cache_version
     with _lock:
         conn = _connect()
         try:
             cursor = conn.cursor()
             cursor.execute("SELECT dc_chat_id FROM subscriptions WHERE topic = ?", (topic,))
-            rows = cursor.fetchall()
-            return [row[0] for row in rows]
+            subscribers = [row[0] for row in cursor.fetchall()]
         finally:
             conn.close()
+    with _cache_lock:
+        if version == _cache_version:
+            _subscribers_cache[topic] = tuple(subscribers)
+            while len(_subscribers_cache) > SUBSCRIBERS_CACHE_MAX:
+                _subscribers_cache.popitem(last=False)
+    return subscribers
 
 def topic_in_use(topic: str) -> bool:
     """True if the topic has a channel or any subscriber (one query)."""
@@ -193,6 +231,7 @@ def add_channel(chat_id: int, topic: str, name: str, owner: str, acc_id: int, in
             return False
         finally:
             conn.close()
+            _forget_subscribers(topic)
 
 def get_channel_by_topic(topic: str) -> dict | None:
     with _lock:
@@ -211,6 +250,16 @@ def get_channels_by_owner(owner: str) -> list[dict]:
             conn.row_factory = sqlite3.Row
             rows = conn.execute("SELECT * FROM channels WHERE owner = ? ORDER BY created_at, chat_id", (owner,)).fetchall()
             return [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+def channel_counts(owner: str) -> tuple[int, int]:
+    """(channels of this owner, channels of all owners): one connection, one query."""
+    with _lock:
+        conn = _connect()
+        try:
+            row = conn.execute("SELECT COALESCE(SUM(owner = ?), 0), COUNT(*) FROM channels", (owner,)).fetchone()
+            return row[0], row[1]
         finally:
             conn.close()
 
@@ -237,6 +286,7 @@ def delete_channel(topic: str) -> dict | None:
             return dict(row)
         finally:
             conn.close()
+            _forget_subscribers(topic)
 
 def drop_gone_channels(chat_ids: list[int]) -> int:
     """Forget channels whose chats no longer exist (one connection for the whole batch).
@@ -257,6 +307,7 @@ def drop_gone_channels(chat_ids: list[int]) -> int:
             cursor.execute(f"DELETE FROM subscriptions WHERE dc_chat_id IN ({placeholders})", tuple(channel_ids))
             cursor.execute(f"DELETE FROM channels WHERE chat_id IN ({placeholders})", tuple(channel_ids))
             conn.commit()
+            _forget_subscribers()
             return len(channel_ids)
         finally:
             conn.close()
@@ -287,6 +338,10 @@ def add_notification(topic: str, title: str, message: str, priority: int):
         finally:
             conn.close()
 
+_SHOWN_COLUMNS = (f"id, topic, substr(title, 1, {SHOWN_TITLE_CHARS}) AS title, "
+                  f"substr(message, 1, {SHOWN_MESSAGE_CHARS}) AS message, priority, created_at")
+
+
 def get_recent_notifications(topics: list[str], limit: int = 5) -> list[dict]:
     """Get recent notifications for a list of topics."""
     if not topics:
@@ -300,8 +355,8 @@ def get_recent_notifications(topics: list[str], limit: int = 5) -> list[dict]:
             
             placeholders = ','.join(['?'] * len(topics))
             query = f"""
-                SELECT * FROM notifications 
-                WHERE topic IN ({placeholders}) 
+                SELECT {_SHOWN_COLUMNS} FROM notifications
+                WHERE topic IN ({placeholders})
                 ORDER BY id DESC LIMIT ?
             """
             cursor.execute(query, (*topics, limit))
@@ -310,15 +365,15 @@ def get_recent_notifications(topics: list[str], limit: int = 5) -> list[dict]:
         finally:
             conn.close()
 
-def get_messages_since(topic: str, since: str) -> list[dict]:
-    """Get messages for a topic since a specific time or ID."""
+def get_messages_since(topic: str, since: str, limit: int = HISTORY_MAX_ROWS) -> list[dict]:
+    """Get messages for a topic since a specific time or ID: the newest `limit` rows, oldest first."""
     with _lock:
         conn = _connect()
         try:
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
             
-            query = "SELECT * FROM notifications WHERE topic = ?"
+            query = f"SELECT {_SHOWN_COLUMNS} FROM notifications WHERE topic = ?"
             params = [topic]
             
             if since and since != 'all':
@@ -343,10 +398,13 @@ def get_messages_since(topic: str, since: str) -> list[dict]:
                         query += " AND created_at >= ?"
                         params.append(val)
                         
-            query += " ORDER BY id ASC"
+            limit = max(1, min(int(limit), HISTORY_MAX_ROWS))
+            # newest rows first so LIMIT keeps the most recent ones, then back to oldest first
+            query += " ORDER BY id DESC LIMIT ?"
+            params.append(limit)
             cursor.execute(query, tuple(params))
             rows = cursor.fetchall()
-            return [dict(r) for r in rows]
+            return [dict(r) for r in reversed(rows)]
         finally:
             conn.close()
 

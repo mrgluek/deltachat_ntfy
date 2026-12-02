@@ -5,6 +5,59 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.0] - 2026-12-01
+
+Security and load audit of 1.7.2 (all 15 findings). Anonymous publishing keeps working; abuse is limited instead of requiring a token.
+
+### Deploy step (once, by hand)
+The container now runs as uid 10001. Before deploying: stop the bot, `chown -R 10001:10001 data`, then `./update.sh`. From 1.8.0 on, `update.sh` checks the owner of everything in `data/` before it changes anything and stops with that command if it is wrong. **The very first upgrade 1.7.2 to 1.8.0 runs the old `update.sh` without that check: do the `chown` before the v1.8.0 tag is pushed or cron runs.** the container refuses to start on a root-owned `data/` with the same hint. New settings are listed in the README and `.env.example`; every one is also passed through `docker-compose.yml`.
+
+### Security
+- H1 Size limits. The notification text is cut to 4,096 bytes (`MAX_MESSAGE_BYTES`) before it is stored, title/tags/click to 250/250/2,048; a text body above 64 KB gets 413 and is never read to the end (chunked, no length announced included); an upload above 5 MB (`MAX_UPLOAD_BYTES`, was 15 MB) gets 413 from its announced length. A body must arrive within 30 s. History output is bounded: `since=all` returns the newest 1,000 rows at most, and the topic page, `/last` and the JSON stream cut each row to the same sizes (rows stored before this release too).
+- H2 SSRF. `Attach` downloads through `netguard.py`: the name is resolved once, the answer is checked (loopback, private incl. the whole Docker 172.16/12, link-local/metadata, CGNAT, multicast, reserved, IPv6 unique-local/link-local, IPv4 embedded in IPv6 as mapped/NAT64/6to4/Teredo; a mixed answer is refused as a whole) and the connection is made to exactly that answer. There is no second lookup to rebind. No redirects, no environment proxies, fail closed. A refused URL is neither fetched nor forwarded to stream clients.
+- H3 One publisher cannot fill the shared send queue. The outbox serves publishers in turn (client IP for HTTP, chat for replies) and limits waiting jobs per publisher (100) and per topic (150) while a backlog exists; a batch bigger than that is still taken when nothing of that publisher or topic is waiting (the global `OUTBOX_MAX_QUEUED` still applies). A POST that does not fit is refused before anything is stored, with `503 Retry-After: 60`; a notification dropped after admission also gets 503, never 200. The help text no longer sends new users to the shared topic `test`.
+- M1 `Attach` is no open download proxy: nothing is downloaded for a topic without subscribers or for an empty message; 5 downloads per IP per minute (429), 3 at a time (503), 5 MB per file (`Content-Length` checked before reserving budget).
+- M2 Hourly byte budgets for attachments in the core's blob directory: 30 MB per IP, 50 MB per topic, 150 MB for all (uploads and downloads), 429 beyond. An hourly check warns in the log when the core's data directory passes 1,024 MB (`BLOB_DIR_WARN_MB`).
+- M4 Command replies cannot starve notifications: 10 commands per user per minute (`COMMAND_RATE_MAX`), then silence; replies and urgent jobs have class caps (100) and yield to normal jobs after 3 sends in a row. `/stats` in a group scans at most 50 members and remembers the answer per group for 10 minutes.
+- M5 Admin is by key fingerprint only. An address without a stored fingerprint grants nothing (log warning at start); `/initadmin` refuses until the fingerprint is readable and stores nothing before. `set_admin.py --email` alone says so.
+- M6 No access log (it carried `?auth=` and topic names); topics appear in logs as a short hash; the `Incoming POST` line and the unrotated `data/debug.log` write are gone; repeated rate-limit/unauthorized lines are throttled to one a minute.
+- L1 The right-most untrusted `X-Forwarded-For` entry is still the client, read only from a trusted peer; `X-Real-IP` is the fallback; a trusted proxy that sends neither is logged once. `TRUSTED_PROXIES` now reaches the container.
+- L2 A topic quoted from a message must pass `valid_topic`.
+- L3 `/debug` is admin only.
+- L4 At most 500 channels in total (`CHANNELS_MAX_TOTAL`, admin exempt) and 10 new channels a minute for everybody. The greeting check reads the current chat type (`chat_kind`); see the note below.
+- L5 Container: unprivileged uid, `read_only`, `cap_drop: ALL`, tmpfs for `/tmp` (300 MB) and the home directory, base image pinned by digest, direct dependencies pinned exactly.
+- L6 An image file whose header (PNG, GIF, JPEG, WebP, BMP) declares more than 25 megapixels, or that cannot be read (HEIC, AVIF, TIFF, damaged), is sent as a plain file.
+
+### Load (what runs how often)
+- HTTP publish: up to 30 per IP per minute and 60 per topic per minute allowed; about 100 a day on de2 (80 subscriptions, at most 3 per topic); designed for 1,000 subscriptions and a topic with 300 chats. Delivery: one outbox job per subscriber chat, 50 sends a minute.
+- M3 No RPC per subscriber on the event loop. The account and chat kind of a subscriber chat are cached (6 h; chats no account knows are remembered for 10 min; a "chat is gone" send error, `/unsub` and `/rmaccount` invalidate), the whole fan-out runs in a worker thread, the subscriber list per topic is cached in memory (dropped by every subscribe/unsubscribe/channel change), the notification text is formatted once per chat kind instead of once per subscriber, and one INFO line is logged per publication instead of three per subscriber. Topic page and stream history reads run off the loop too. The daily stats use the same path.
+- Scale tests (`tests/test_load_gate.py`, 1,000 generated subscriptions, a topic with 300 chats) assert these bounds; 8 of its 11 tests fail and 1 errors on 1.7.2, all pass now.
+- Measured with `tests/bench_publish.py` (generated dataset, fake RPC, Python 3.15 on a laptop; CPU is relative, counts are exact):
+
+| Per POST to a topic with 300 chats | 1.7.2 | 1.8.0 first POST (cold) | 1.8.0 later POSTs (warm) |
+| --- | --- | --- | --- |
+| chat-info RPC (blocking, on the event loop in 1.7.2) | 300 | 300 (worker thread) | 0 |
+| account-list RPC | 1 | 1 | 0 |
+| send RPC | 300 | 300 | 300 |
+| SQLite connections | 2 | 2 | 1 |
+| INFO log lines | 901 | 1 | 1 |
+| CPU ms (per delivery in µs) | 5.8-7.5 (19-25) | 3.0 (10) | 2.1 (7) |
+| longest event-loop stall with 1 ms RPC latency | 804-815 ms | 1.5 ms | 2.9 ms |
+
+  A topic with 10 chats: 10 chat-info RPC and 2 connections per POST before, 0 and 1 after the first POST. Per delivery the non-send RPC cost went from 1.0 to 0.0. `Outbox.submit` no longer scans the queue: 5.9 µs to 1.6 µs per submit with 245 waiting.
+- New timer path: one hourly directory size scan of the core's data directory (25 MB on de2, a few thousand files at most). No other new timers; no new per-item connection, config read, RPC or network call inside a loop.
+
+### Changed
+- Upload limit 15 MB to 5 MB; `Attach` file limit 15 MB to 5 MB (both configurable).
+- The notification text is cut at 4,096 bytes (ends with `...`) instead of being stored in full.
+- Outbox: `submit()` takes `source` and `topic`; `admit(n, ...)` tells a caller beforehand whether a batch fits.
+- `docker-compose.yml` passes every setting the bot reads (before, only 4 reached the container; `TRUSTED_PROXIES`, `RATE_LIMIT_MAX` and the others could not be set).
+
+### Notes for the owner
+- After the greeting fix, users who have no `greeted_<id>` row yet receive the welcome text once on their next message. Before deploy, `docker logs deltachat_ntfy_bot | grep -c "New user detected"` shows whether the old check ever worked (if it did, nothing changes).
+- A topic with more subscribers than `OUTBOX_MAX_QUEUED` (300) cannot be posted to; raise the setting if a topic really has that many chats. A client that retries after a 503 may deliver to the chats that were already queued twice.
+- Not verified in a running container (no Docker daemon where this was written): after deploy check `docker compose logs ntfy_bot` for start-up errors from the read-only filesystem.
+
 ## [1.7.2] - 2026-11-24
 
 ### Fixed

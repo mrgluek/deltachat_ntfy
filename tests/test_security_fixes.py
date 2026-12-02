@@ -14,6 +14,7 @@ import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import bot
+import fakes
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -25,7 +26,7 @@ def request(topic="alerts", headers=None, query=None, body=b"hello"):
     req.query = query or {}
     req.path = "/" + (topic or "")
     req.remote = "203.0.113.100"
-    req.read = AsyncMock(return_value=body)
+    fakes.set_body(req, body)
     return req
 
 
@@ -58,7 +59,8 @@ class TestAdminAuthorization(unittest.TestCase):
         b = MagicMock()
         b.rpc.get_contact.return_value.address = "admin@example.com"
         for admin_fp, contact_fp, expected in (("ABC", None, False), ("ABC", "abc", True),
-                                                ("ABC", "DEF", False), (None, None, True)):
+                                                ("ABC", "DEF", False), (None, None, False),
+                                                (None, "ABC", False)):
             with self.subTest(admin_fp=admin_fp, contact_fp=contact_fp), \
                     patch("bot.database.get_admin_fingerprint", return_value=admin_fp), \
                     patch("bot.database.get_config", return_value="ADMIN@example.com"), \
@@ -76,6 +78,7 @@ class TestAdminAuthorization(unittest.TestCase):
 
 class TestWebSecurity(unittest.TestCase):
     def setUp(self):
+        bot.forget_chat_route()
         self.patches = [patch("bot.is_rate_limited", return_value=False),
                         patch("bot.check_rate_limit", return_value=True),
                         patch("bot.AUTH_TOKEN", None),
@@ -159,27 +162,25 @@ console.log(JSON.stringify({html: result, escaped: escapeHtml(payload)}));
                 self.assertNotIn("secret", str(logger.mock_calls))
                 self.assertNotIn("Authorization", str(logger.mock_calls))
 
-    def test_attachment_dns_runs_off_event_loop_and_redirects_disabled(self):
-        main_thread = threading.get_ident()
-        threads = []
-        def resolve(*args, **kwargs):
-            threads.append(threading.get_ident())
-            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.8.8.8", 443))]
-        response = MagicMock(status=302)
+    def test_attachment_redirects_disabled(self):
+        response = MagicMock(status=302, content_length=None)
         response.headers = {"Location": "http://127.0.0.1/secret"}
         session = MagicMock()
         session.get.return_value.__aenter__ = AsyncMock(return_value=response)
+        session.get.return_value.__aexit__ = AsyncMock(return_value=False)
         client = MagicMock()
         client.__aenter__ = AsyncMock(return_value=session)
-        with patch("bot.socket.getaddrinfo", side_effect=resolve), \
-                patch("bot.database.get_config", return_value="0"), \
+        client.__aexit__ = AsyncMock(return_value=False)
+        with patch("bot.database.get_config", return_value="0"), \
                 patch.dict(os.environ, {"ALLOW_PRIVATE_NETWORKS": "0"}), \
-                patch("bot.aiohttp.ClientSession", return_value=client):
+                patch("bot.database.get_subscribers", return_value=[1]), \
+                patch("bot._allow_private_networks", return_value=False), \
+                patch("bot.netguard.guarded_session", return_value=client):
+            bot._rate_limits.clear()
             resp = asyncio.run(bot.handle_ntfy_post(request(headers={"Attach": "https://remote.social/file"})))
         self.assertEqual(resp.status, 200)
-        self.assertTrue(threads)
-        self.assertTrue(all(t != main_thread for t in threads))
-        session.get.assert_called_once_with("https://remote.social/file", allow_redirects=False)
+        import yarl
+        session.get.assert_called_once_with(yarl.URL("https://remote.social/file"), allow_redirects=False)
 
     def test_former_dns_bypasses_and_shared_address_space_rejected(self):
         for host in ("remote.social", "test.example", "example.com", "a.test"):
@@ -263,3 +264,45 @@ esac
                 calls = log.read_text().splitlines()
                 self.assertLess(calls.index("git reset --hard chosen-release"), calls.index("docker compose up -d --build"))
         self.assertTrue(os.stat(ROOT / "update.sh").st_mode & 0o111)
+
+
+class TestUpdateScriptDataOwnership(unittest.TestCase):
+    def run_update(self, data_owner_ok):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            script = directory / "update.sh"
+            shutil.copy2(ROOT / "update.sh", script)
+            (directory / ".env.local").write_text("UPDATE_REF=v1.8.0\n")
+            (directory / "data").mkdir()
+            stat = directory / "find"
+            stat.write_text("#!/bin/bash\n%s\n" % ("true" if data_owner_ok else "echo data/ntfy.db"))
+            git = directory / "git"
+            git.write_text('''#!/bin/bash
+printf 'git %s\\n' "$*" >> "$CALL_LOG"
+case "$*" in
+ 'rev-parse refs/tags/v1.8.0^{commit}') echo new-release;;
+ 'rev-parse HEAD') echo old-head;;
+esac
+''')
+            docker = directory / "docker"
+            docker.write_text('#!/bin/bash\nprintf "docker %s\\n" "$*" >> "$CALL_LOG"\n')
+            for tool in (stat, git, docker):
+                tool.chmod(0o755)
+            log = directory / "calls"
+            log.write_text("")
+            result = subprocess.run(["bash", str(script)], capture_output=True, text=True,
+                                    env={**os.environ, "PATH": str(directory) + os.pathsep + os.environ["PATH"],
+                                         "CALL_LOG": str(log), "MONITOR_URL": ""})
+            return result, log.read_text().splitlines()
+
+    def test_deploy_stops_before_any_change_when_data_is_not_owned_by_the_container_user(self):
+        result, calls = self.run_update(False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("chown -R 10001:10001 data", result.stdout)
+        self.assertNotIn("git reset --hard new-release", calls)
+        self.assertFalse(any(c.startswith("docker") for c in calls))
+
+    def test_deploy_proceeds_when_data_is_owned_by_the_container_user(self):
+        result, calls = self.run_update(True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("git reset --hard new-release", calls)
