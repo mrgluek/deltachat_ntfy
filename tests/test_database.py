@@ -68,8 +68,8 @@ class TestDatabase(unittest.TestCase):
         self.assertIn("news", subs)
 
         subscribers = database.get_subscribers("alerts")
-        self.assertIn(100, subscribers)
-        self.assertIn(200, subscribers)
+        self.assertIn((0, 100), subscribers)
+        self.assertIn((0, 200), subscribers)
 
         self.assertTrue(database.unsubscribe(100, "alerts"))
         self.assertNotIn("alerts", database.get_subscriptions(100))

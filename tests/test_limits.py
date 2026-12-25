@@ -3,6 +3,7 @@ import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import bot
+from outbox import PRIO_NORMAL
 import fakes
 
 
@@ -149,7 +150,7 @@ class TestPublisherLimits(unittest.TestCase):
                          patch.object(bot, 'dc_accid', 1),
                          patch.object(bot, 'AUTH_TOKEN', None),
                          patch('bot.database.add_notification'),
-                         patch('bot.database.get_subscribers', return_value=[1, 2])]
+                         patch('bot.database.get_subscribers', return_value=[(1, 1), (1, 2)])]
         for patcher in self.patchers:
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -161,12 +162,14 @@ class TestPublisherLimits(unittest.TestCase):
         return asyncio.run(bot.handle_ntfy_post(request(remote, headers)))
 
     def test_backlog_rejected_before_file_creation(self):
-        with patch.object(bot, 'OUTBOX_MAX_QUEUED', 1), patch('bot.create_attachment_file') as create:
+        self.ob.submit(lambda: None, priority=PRIO_NORMAL, source='ip:earlier')
+        with patch('outbox.MAX_QUEUED', 1), patch('outbox.NEWCOMER_EXTRA', 0), \
+                patch('bot.create_attachment_file') as create:
             response = self.post({'Filename': 'a.png'})
         self.assertEqual(response.status, 503)
         self.assertEqual(response.headers['Retry-After'], '60')
         create.assert_not_called()
-        self.assertEqual(self.ob.waiting_total(), 0)
+        self.assertEqual(self.ob.waiting_total(), 1)
 
     def test_topic_limit_across_ips_and_chat_send(self):
         with patch.object(bot, 'TOPIC_RATE_MAX', 2):
@@ -257,6 +260,7 @@ class TestPublisherLimits(unittest.TestCase):
         self.assertEqual(bot._temp_attach_used, 0)
 
     def test_fanout_exception_cleans_attachment(self):
+        bot.database.get_subscribers.return_value = [(0, 1)]  # no account stored: the accounts are listed
         bot.dc_bot_instance.rpc.get_all_account_ids.side_effect = RuntimeError('rpc broken')
         with self.assertRaises(RuntimeError):
             self.post({'Filename': 'ok.png'})

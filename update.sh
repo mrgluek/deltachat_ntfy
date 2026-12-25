@@ -44,7 +44,9 @@ echo "Checking for updates..."
 # --- FALLBACK LOGIC ---
 ACTIVE_REMOTE=""
 
-if git fetch --tags origin; then
+# --prune-tags: the origin's tags are the releases; a tag that exists only locally (taken from the
+# mirror earlier) is removed. Not done for the mirror, which may lag behind.
+if git fetch --prune --prune-tags --tags origin; then
     ACTIVE_REMOTE="origin"
     echo "✅ GitHub (origin) is reachable."
 elif git fetch --tags backup; then
@@ -62,6 +64,11 @@ if [ -z "$UPDATE_REF" ]; then
     fi
     TARGET="refs/tags/$TAG"
     WHAT="release $TAG"
+    # A release is a tag on main (GitHub's last known one, or the mirror's when that is in use)
+    if ! git merge-base --is-ancestor "$TARGET^{commit}" refs/remotes/origin/main 2>/dev/null \
+        && ! git merge-base --is-ancestor "$TARGET^{commit}" "refs/remotes/$ACTIVE_REMOTE/main" 2>/dev/null; then
+        fail "Release tag $TAG is not on main, not deploying it (UPDATE_REF=$TAG in .env.local overrides)."
+    fi
 elif git rev-parse --verify --quiet "refs/tags/$UPDATE_REF^{commit}" >/dev/null; then
     TARGET="refs/tags/$UPDATE_REF"
     WHAT="release $UPDATE_REF (pinned by UPDATE_REF)"
@@ -89,7 +96,8 @@ if [ "$LOCAL" != "$REMOTE" ] || [ "$FORCE" = true ]; then
     # Since 1.8.0 the container runs as uid 10001, which must own ./data. Checked before anything is
     # changed, so a missing chown leaves the running bot and this checkout as they were.
     if [ -d data ] && git cat-file -e "$REMOTE:docker-entrypoint.sh" 2>/dev/null; then
-        WRONG_OWNER=$(find data ! -uid 10001 -print -quit 2>/dev/null)
+        # data/ is closed to other users: as one of them find cannot look inside and must not abort
+        WRONG_OWNER=$(find data ! -uid 10001 -print -quit 2>/dev/null || true)
         if [ -n "$WRONG_OWNER" ]; then
             fail "$WRONG_OWNER is not owned by uid 10001, this release runs as 10001. Stop the bot, run 'chown -R 10001:10001 data', then run ./update.sh again (see CHANGELOG 1.8.0)."
         fi

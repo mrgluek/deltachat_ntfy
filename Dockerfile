@@ -15,7 +15,8 @@ RUN groupadd --gid 10001 ntfy \
 
 WORKDIR /app
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+# Every package with its hash; regenerate from requirements.in (see README)
+RUN pip install --no-cache-dir --require-hashes -r requirements.txt
 COPY . .
 RUN chmod 755 /app/docker-entrypoint.sh
 

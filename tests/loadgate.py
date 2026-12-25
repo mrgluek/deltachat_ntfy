@@ -4,6 +4,7 @@ Used by test_load_gate.py (bounds that must hold) and bench_publish.py (before/a
 It only touches interfaces that exist in old and new code, so the same run measures both."""
 import asyncio
 import collections
+import inspect
 import os
 import tempfile
 import threading
@@ -73,10 +74,13 @@ class Dataset:
         self._saved_path = database.DB_PATH
         database.DB_PATH = os.path.join(self.tmp.name, "load.db")
         database.init_db()
+        # subscriptions know their account where the measured code stores one
+        account = ({"acc_id": self.rpc.accounts[0]}
+                   if "acc_id" in inspect.signature(database.subscribe).parameters else {})
         for chat in range(1, self.big + 1):
-            database.subscribe(chat, "big")
+            database.subscribe(chat, "big", **account)
         for i in range(self.subscriptions - self.big):
-            database.subscribe(10_000 + i, f"topic{i // 10}")
+            database.subscribe(10_000 + i, f"topic{i // 10}", **account)
         real_connect = database._connect
 
         def counting_connect(*a, **k):

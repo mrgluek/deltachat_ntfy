@@ -31,8 +31,7 @@ import database
 import dc_fingerprint
 import netguard
 import transports_view
-from outbox import (outbox as dc_outbox, OutboxFull, PRIO_URGENT, PRIO_REPLY, PRIO_NORMAL, PRIO_LOW,
-                    MAX_QUEUED as OUTBOX_MAX_QUEUED)
+from outbox import outbox as dc_outbox, OutboxFull, PRIO_URGENT, PRIO_REPLY, PRIO_NORMAL, PRIO_LOW
 
 try:
     import qrcode
@@ -45,7 +44,7 @@ import collections
 # Initialize logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger("ntfy_bot")
-VERSION = "1.8.1"
+VERSION = "1.9.0"
 # Attachments over 64 KB are not downloaded automatically. Not 1 byte: the core then also defers
 # every plain text message (commands, links) to a one-by-one "download later", which delays replies.
 DOWNLOAD_LIMIT = 65536
@@ -71,6 +70,26 @@ def _env_int(name, default):
 
 
 AUTH_TOKEN = os.getenv("AUTH_TOKEN")
+# Topics the bot speaks on. Over HTTP they need RESERVED_TOKEN (or AUTH_TOKEN when that is not set);
+# from Delta Chat only the administrator can post to them. RESERVED_TOPICS replaces the default list
+# ("none": nothing is reserved). "changelog" joins the default once RESERVED_TOKEN is set, so that
+# an existing anonymous release notification keeps working until a token exists for it.
+RESERVED_TOKEN = os.getenv("RESERVED_TOKEN") or None
+
+
+def _reserved_topics(value, has_token):
+    if not value:
+        value = "announcements,stats" + (",changelog" if has_token else "")
+    if value.strip().lower() == "none":
+        return frozenset()
+    return frozenset(topic.strip() for topic in value.split(",") if topic.strip())
+
+
+RESERVED_TOPICS = _reserved_topics(os.getenv("RESERVED_TOPICS"), bool(RESERVED_TOKEN))
+# When set, X-Forwarded-For / X-Real-IP are read only from requests that carry it in X-Proxy-Secret
+PROXY_SECRET = os.getenv("PROXY_SECRET") or None
+SUBSCRIBERS_MAX_PER_TOPIC = _env_int("SUBSCRIBERS_MAX_PER_TOPIC", 300)  # chats; 0: no limit
+SUBSCRIPTIONS_MAX_PER_USER = _env_int("SUBSCRIPTIONS_MAX_PER_USER", 50)  # made by one user; 0: no limit
 RATE_LIMIT_WINDOW = 60 # seconds
 RATE_LIMIT_MAX = _env_int("RATE_LIMIT_MAX", 30) # messages per minute per IP
 TOPIC_RATE_MAX = _env_int("TOPIC_RATE_MAX", 60)
@@ -284,7 +303,7 @@ def is_safe_url(url: str, allow_private: bool | None = None) -> tuple[bool, str]
 
 def push_to_listeners(topic, msg_payload):
     streams = tuple(listeners.get(topic, ()))
-    logger.debug("push_to_listeners: topic=%s streams=%d", topic, len(streams))
+    logger.debug("push_to_listeners: topic=%s streams=%d", topic_tag(topic), len(streams))
     for stream in streams:
         if web_server_loop:
             try:
@@ -293,6 +312,17 @@ def push_to_listeners(topic, msg_payload):
                 logger.debug("Stream loop closed")
 
 _warned_no_forwarded = set()
+
+
+def _same_secret(given, expected) -> bool:
+    return hmac.compare_digest(str(given or "").encode("utf-8", "replace"), expected.encode("utf-8"))
+
+
+def _has_token(request, token) -> bool:
+    """True if the request carries `token` as a Bearer header, X-Auth-Token or ?auth=."""
+    return any([_same_secret(request.headers.get("Authorization"), f"Bearer {token}"),
+                _same_secret(request.query.get("auth"), token),
+                _same_secret(request.headers.get("X-Auth-Token"), token)])
 
 
 def get_client_ip(request):
@@ -305,6 +335,10 @@ def get_client_ip(request):
     except (ValueError, TypeError):
         return remote
     if not any(peer in network for network in TRUSTED_PROXIES):
+        return remote
+    if PROXY_SECRET and not _same_secret(request.headers.get("X-Proxy-Secret"), PROXY_SECRET):
+        log_throttled(logging.WARNING, "proxy-secret", "Request from a trusted address without the right "
+                      "X-Proxy-Secret: its forwarded client address is ignored", every=3600)
         return remote
     try:
         forwarded = request.headers.get("X-Forwarded-For", "")
@@ -439,7 +473,8 @@ def queue_notification(acc_id, dc_chat_id, msg_data, priority: int, topic: str, 
             return dc_bot_instance.rpc.send_msg(acc_id, dc_chat_id, msg_data)
         except Exception as e:
             if _chat_gone(e):
-                forget_chat_route(dc_chat_id)
+                forget_chat_route((acc_id, dc_chat_id))
+                forget_chat_route((0, dc_chat_id))
             raise
     return dc_outbox.submit(send, priority=priority, label=f"{topic_tag(topic)} to chat {dc_chat_id}",
                             source=source, topic=topic, admitted=admitted)
@@ -450,43 +485,54 @@ def queue_notification(acc_id, dc_chat_id, msg_data, priority: int, topic: str, 
 ROUTE_TTL = 6 * 3600     # a chat's account and kind do not change
 ROUTE_GONE_TTL = 600     # a chat that no account knows is looked up again after this
 ROUTE_CACHE_MAX = 20000
-_route_cache = collections.OrderedDict()  # chat id -> (expires, (acc_id, is_private, topic_sender) or None)
+# (account id, chat id) -> (expires, (acc_id, is_private, topic_sender) or None); account id 0 is a
+# subscription from before the account was stored
+_route_cache = collections.OrderedDict()
 _route_lock = threading.Lock()
 
 
-def forget_chat_route(chat_id=None):
-    """Drops one chat from the route cache (it is gone, or its subscription changed), or all of it."""
+def forget_chat_route(key=None):
+    """Drops one (account id, chat id) from the route cache (it is gone, or its subscription
+    changed), or all of it."""
     with _route_lock:
-        if chat_id is None:
+        if key is None:
             _route_cache.clear()
         else:
-            _route_cache.pop(chat_id, None)
+            _route_cache.pop(key, None)
 
 
-def resolve_chat_routes(chat_ids):
-    """(routes, gone): routes maps a chat id to (account id, is_private, topic_sender) for every chat
-    some account knows; gone lists the chats every account reported as missing (fresh lookups only).
+def resolve_chat_routes(chats):
+    """(routes, gone): routes maps (account id, chat id) to (account id, is_private, topic_sender) for
+    every chat that exists; gone lists the chats reported as missing (fresh lookups only).
 
-    Warm chats cost no RPC at all. Chats not seen before cost one get_all_account_ids call for the
-    whole batch plus one get_basic_chat_info per chat and account, once per ROUTE_TTL, not per post."""
+    Warm chats cost no RPC at all. A chat not seen before costs one get_basic_chat_info, once per
+    ROUTE_TTL, not per post. Only account-less rows (account 0) are tried on every account, after one
+    get_all_account_ids call for the whole batch."""
     now = time.monotonic()
     routes, misses = {}, []
     with _route_lock:
-        for chat_id in dict.fromkeys(chat_ids):
-            entry = _route_cache.get(chat_id)
+        for key in dict.fromkeys(chats):
+            entry = _route_cache.get(key)
             if entry is not None and entry[0] > now:
                 if entry[1] is not None:
-                    routes[chat_id] = entry[1]
+                    routes[key] = entry[1]
             else:
-                misses.append(chat_id)
+                misses.append(key)
     gone = []
     if misses:
         rpc = dc_bot_instance.rpc
-        account_ids = rpc.get_all_account_ids()
+        account_ids = None
         fresh = {}
-        for chat_id in misses:
-            found, missing = None, bool(account_ids)
-            for acc_id in account_ids:
+        for key in misses:
+            own_acc, chat_id = key
+            if own_acc:
+                candidates = (own_acc,)
+            else:
+                if account_ids is None:
+                    account_ids = rpc.get_all_account_ids()
+                candidates = account_ids
+            found, missing = None, bool(candidates)
+            for acc_id in candidates:
                 try:
                     chat_info = rpc.get_basic_chat_info(acc_id, chat_id)
                 except Exception as e:
@@ -496,11 +542,11 @@ def resolve_chat_routes(chat_ids):
                 found = (acc_id, is_private, topic_sender)
                 break
             if found:
-                routes[chat_id] = found
-                fresh[chat_id] = (now + ROUTE_TTL, found)
+                routes[key] = found
+                fresh[key] = (now + ROUTE_TTL, found)
             elif missing:
-                gone.append(chat_id)
-                fresh[chat_id] = (now + ROUTE_GONE_TTL, None)
+                gone.append(key)
+                fresh[key] = (now + ROUTE_GONE_TTL, None)
             # an RPC error that is not "no such chat" is not cached: the next post tries again
         with _route_lock:
             _route_cache.update(fresh)
@@ -509,9 +555,34 @@ def resolve_chat_routes(chat_ids):
     return routes, gone
 
 
+def adopt_legacy_subscriptions(bot):
+    """Once after an upgrade: stores the account of subscriptions that have none. With one account
+    that is one transaction and no RPC; with several, one chat lookup per such chat, this one time."""
+    chats = database.legacy_subscription_chats()
+    if not chats:
+        return
+    account_ids = bot.rpc.get_all_account_ids()
+    if not account_ids:
+        return
+    accounts = {}
+    for chat_id in chats:
+        if len(account_ids) == 1:
+            accounts[chat_id] = account_ids[0]
+            continue
+        for acc_id in account_ids:
+            try:
+                bot.rpc.get_basic_chat_info(acc_id, chat_id)
+            except Exception:
+                continue
+            accounts[chat_id] = acc_id  # the account such a subscription was delivered through
+            break
+    database.adopt_subscriptions(accounts)
+    logger.info(f"Stored the account of {len(accounts)} of {len(chats)} older subscribed chat(s)")
+
+
 def fan_out(topic, subscribers, title, message, priority_raw, tags_raw, click_raw, send_priority,
             source=None, file_path=None, skip_chat=None):
-    """Queues one notification per subscriber chat. Returns (futures of the queued sends, number of
+    """Queues one notification per subscriber (account id, chat id). Returns (futures of the queued sends, number of
     sends the outbox refused). Runs in a worker thread (RPC calls block); a warm post makes no RPC."""
     sends, refused = [], 0
     if not subscribers or not dc_bot_instance or dc_accid is None:
@@ -522,14 +593,15 @@ def fan_out(topic, subscribers, title, message, priority_raw, tags_raw, click_ra
     texts = {}  # the text only differs by is_private: format once per publication, not per subscriber
     viewtype = attachment_viewtype(file_path) if file_path else None
     unknown = 0
-    for chat_id in subscribers:
-        if chat_id == skip_chat:
-            continue
-        route = routes.get(chat_id)
+    for key in subscribers:
+        chat_id = key[1]
+        route = routes.get(key)
         if route is None:
             unknown += 1
             continue
         acc_id, is_private, topic_sender = route
+        if (acc_id, chat_id) == skip_chat:
+            continue
         try:
             if is_private not in texts:
                 texts[is_private] = format_notification(title, message, priority_raw, tags_raw, click_raw,
@@ -857,17 +929,17 @@ def _chat_gone(error) -> bool:
     return "Query returned no rows" in str(error)
 
 
-def _forget_gone_channels(chat_ids):
-    """Called once per publication with the chats that were missing on every account.
+def _forget_gone_channels(chats):
+    """Called once per publication with the (account id, chat id) found missing.
     Removes them only if they are channels (one DB connection for the batch)."""
-    if not chat_ids:
+    if not chats:
         return
     try:
-        removed = database.drop_gone_channels(chat_ids)
+        removed = database.drop_gone_channels(chats)
         if removed:
-            logger.warning(f"Removed {removed} channel(s) whose chat no longer exists: {chat_ids}")
+            logger.warning(f"Removed {removed} channel(s) whose chat no longer exists: {chats}")
     except Exception as e:
-        logger.error(f"Could not remove gone channels {chat_ids}: {e}")
+        logger.error(f"Could not remove gone channels {chats}: {e}")
 
 
 def clip_bytes(value, limit: int) -> str:
@@ -1090,15 +1162,7 @@ async def handle_ntfy_post(request):
 
     # 2. Authentication (the token never goes to the log, whichever way it came in)
     if AUTH_TOKEN:
-        auth_header = request.headers.get("Authorization")
-        token_from_query = request.query.get("auth")
-        token_from_header = request.headers.get("X-Auth-Token")
-
-        valid = any(hmac.compare_digest(str(candidate or "").encode("utf-8"), expected.encode("utf-8"))
-                    for candidate, expected in ((auth_header, f"Bearer {AUTH_TOKEN}"),
-                                                (token_from_query, AUTH_TOKEN),
-                                                (token_from_header, AUTH_TOKEN)))
-
+        valid = _has_token(request, AUTH_TOKEN) or bool(RESERVED_TOKEN and _has_token(request, RESERVED_TOKEN))
         if not valid:
             log_throttled(logging.WARNING, "unauthorized", "Unauthorized access attempt from IP %s", ip)
             return web.Response(text="Unauthorized. Please provide a valid AUTH_TOKEN.", status=401)
@@ -1172,6 +1236,12 @@ async def handle_ntfy_post(request):
     if not valid_topic(topic):
         return web.Response(status=400, text="Invalid topic name")
 
+    if topic in RESERVED_TOPICS:
+        token = RESERVED_TOKEN or AUTH_TOKEN
+        if not (token and _has_token(request, token)):
+            log_throttled(logging.WARNING, "reserved", "Publish to a reserved topic refused for IP %s", ip)
+            return web.Response(status=403, text="This topic is reserved. Publishing to it needs its token.")
+
     # Sanitize all strings (surrogates would break the RPC encoding) and cut them to their limits
     topic = sanitize_string(topic)
     title = clip_bytes(sanitize_string(title if isinstance(title, str) else str(title or "")), MAX_TITLE_BYTES)
@@ -1200,8 +1270,7 @@ async def handle_ntfy_post(request):
 
     subscribers = await loop.run_in_executor(None, database.get_subscribers, topic)
     source = f"ip:{ip_bucket}"
-    if (dc_outbox.waiting_total() + len(subscribers) > OUTBOX_MAX_QUEUED
-            or not dc_outbox.admit(len(subscribers), send_priority, source=source, topic=topic)):
+    if not dc_outbox.admit(len(subscribers), send_priority, source=source, topic=topic):
         return web.Response(status=503, text="Notification backlog full", headers={"Retry-After": "60"})
 
     file_path = None
@@ -1351,7 +1420,7 @@ async def handle_index(request):
         <a href="SERVER_URL/announcements">announcements</a>
         </p>
 """
-    html = html.replace("SERVER_URL", bot_url.rstrip('/'))
+    html = html.replace("SERVER_URL", html_escape(bot_url.rstrip('/')))
     
     if dc_bot_instance:
         try:
@@ -1429,12 +1498,13 @@ async def handle_topic_view(request):
     
     # URL parts for display
     parsed_url = urllib.parse.urlparse(bot_url)
-    display_host = parsed_url.netloc or "ntfy.gluek.info"
+    display_host = html_escape(parsed_url.netloc or "ntfy.gluek.info")
 
     server_tz = datetime.datetime.now().astimezone().tzname()
+    bot_href = html_escape(bot_url)
     
     auth_field_html = ""
-    if AUTH_TOKEN:
+    if AUTH_TOKEN or (RESERVED_TOKEN and topic in RESERVED_TOPICS):
         auth_field_html = """
                     <div class="form-group" style="margin-bottom: 1rem;">
                         <label for="pub-token">Auth Token *</label>
@@ -2111,7 +2181,7 @@ async def handle_topic_view(request):
     <div class="container">
         <div class="header">
             <div class="topic-path">
-                <a href="{bot_url}" class="home-link">{display_host}</a>/<span class="topic-name">{html_escape(topic)}</span>
+                <a href="{bot_href}" class="home-link">{display_host}</a>/<span class="topic-name">{html_escape(topic)}</span>
                 <span class="copy-btn-inline" onclick="copyText({html_escape(json.dumps(topic_url))}, this)" title="Copy URL">📋</span>
             </div>
             <div class="actions">
@@ -2200,7 +2270,7 @@ async def handle_topic_view(request):
         </div>
     </div>
     <div class="footer">
-        <a href="{bot_url}">This server</a> is running the <a href="https://github.com/mrgluek/deltachat_ntfy">Delta Chat Ntfy Bot</a>.
+        <a href="{bot_href}">This server</a> is running the <a href="https://github.com/mrgluek/deltachat_ntfy">Delta Chat Ntfy Bot</a>.
     </div>
 </body>
 </html>"""
@@ -2386,14 +2456,14 @@ def debug_command(bot, accid, event):
     
     topic = args.strip() if args.strip() else "test"
     subs = database.get_subscribers(topic)
-    all_topics = database.get_subscriptions(chat_id)
+    all_topics = database.get_subscriptions(chat_id, accid)
     
     debug_msg = f"**Debug Info**\n"
     debug_msg += f"dc_bot_instance: {'Set' if dc_bot_instance else 'None'}\n"
     debug_msg += f"dc_accid: {dc_accid}\n"
     debug_msg += f"Your chat ID: {chat_id}\n"
     debug_msg += f"Your subscribed topics: {all_topics}\n"
-    debug_msg += f"Subscribers for '{topic}': {subs}\n"
+    debug_msg += f"Subscribers for '{topic}' (account, chat): {subs}\n"
     
     try:
         chat_info = bot.rpc.get_basic_chat_info(accid, chat_id)
@@ -2486,6 +2556,12 @@ def on_init(bot, args):
         except Exception as e:
             bot.logger.warning(f"Could not set avatar: {e}")
     
+    try:
+        adopt_legacy_subscriptions(bot)
+    except Exception as e:
+        # they keep working as before: delivered through the first account that knows the chat
+        bot.logger.error(f"Could not store the account of older subscriptions: {e}")
+
     # Start web server in a separate thread so it works independently
     web_thread = threading.Thread(target=start_web_server_thread, daemon=True)
     web_thread.start()
@@ -2894,7 +2970,22 @@ def _quote_field(quote, name):
         return quote.get(name) or ''
     return getattr(quote, name, '') or ''
 
-def _topic_from_quote(quote, chat_id) -> str | None:
+def _quote_of_another_sender(bot, accid, quote) -> bool:
+    """True if the quoted message is known and was not sent by the bot (or cannot be read). A quote
+    without a message id (the original is no longer stored, messages are deleted after 24 h) is not
+    checked. One RPC per quote reply to a notification-like message."""
+    message_id = _quote_field(quote, 'message_id')
+    if not message_id:
+        return False
+    try:
+        from_id = bot.rpc.get_message(accid, message_id).from_id
+    except Exception as e:
+        logger.debug(f"Could not read the quoted message: {e}")
+        return True
+    return from_id != 1  # DC_CONTACT_ID_SELF
+
+
+def _topic_from_quote(quote, chat_id, accid=None) -> str | None:
     """Topic of the notification that a message quotes, or None.
 
     Private chats: the notification text starts with `[topic]`.
@@ -2908,7 +2999,7 @@ def _topic_from_quote(quote, chat_id) -> str | None:
         sender = _quote_field(quote, name).strip().lstrip('~').strip()
         if sender.startswith('#') and len(sender) > 1:
             topic = sender[1:]
-            if topic in database.get_subscriptions(chat_id):
+            if topic in database.get_subscriptions(chat_id, accid):
                 return topic
     return None
 
@@ -2937,10 +3028,11 @@ def on_new_message(bot, accid, event):
         topic = text[len(base_url)+1:].strip()
         # Use the same topic rule as HTTP publishing and /sub
         if valid_topic(topic):
-            if database.subscribe(msg.chat_id, topic):
+            added = _subscribe_chat(bot, accid, msg, topic)
+            if added:
                 react_or_reply(bot, accid, msg, "✅", topic, f"✅ Subscribed to '{topic}' via link")
-                bot.logger.info(f"Subscribed chat {msg.chat_id} to '{topic}' via URL detection")
-            else:
+                bot.logger.info(f"Subscribed chat {msg.chat_id} to {topic_tag(topic)} via URL detection")
+            elif added is not None:
                 _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=f"ℹ️ Already subscribed to '{topic}'"))
             return
 
@@ -2948,9 +3040,9 @@ def on_new_message(bot, accid, event):
     try:
         quote = getattr(msg, 'quote', None)
         if quote and text and not text.startswith('/'):
-            reply_topic = _topic_from_quote(quote, msg.chat_id)
-            if reply_topic:
-                if _publish_from_chat(bot, accid, reply_topic, text, msg.chat_id) is not False:
+            reply_topic = _topic_from_quote(quote, msg.chat_id, accid)
+            if reply_topic and not _quote_of_another_sender(bot, accid, quote):
+                if _publish_from_chat(bot, accid, reply_topic, text, msg.chat_id, from_id=msg.from_id) is not False:
                     confirm_sent(bot, accid, msg, reply_topic)
                 return
     except Exception as e:
@@ -2975,10 +3067,14 @@ def _greet_new_user(bot, accid, msg):
     except Exception as e:
         bot.logger.error(f"Error in greeting check: {e}")
 
-def _publish_from_chat(bot, accid, topic, message, sender_chat_id, title=""):
+def _publish_from_chat(bot, accid, topic, message, sender_chat_id, title="", from_id=None):
     """Publish a message to a topic from a Delta Chat command/reply.
     Saves to DB, pushes to Pub/Sub listeners, and broadcasts to all subscribers (same path as HTTP).
     """
+    if topic in RESERVED_TOPICS and not (from_id is not None and _is_dc_admin(bot, accid, from_id)):
+        _dc_send_msg_with_stats(bot, accid, sender_chat_id,
+                                MsgData(text="❌ This topic is reserved: only the administrator can post to it."))
+        return False
     if not _hit(f"topic:{topic}", TOPIC_RATE_MAX):
         _dc_send_msg_with_stats(bot, accid, sender_chat_id, MsgData(text="Topic rate limit exceeded. Try again later."))
         return False
@@ -2997,7 +3093,7 @@ def _publish_from_chat(bot, accid, topic, message, sender_chat_id, title=""):
         payload["title"] = title
     push_to_listeners(topic, payload)
     _sends, refused = fan_out(topic, subscribers, title, message, "3", "", "", PRIO_NORMAL,
-                              source=source, skip_chat=sender_chat_id)
+                              source=source, skip_chat=(accid, sender_chat_id))
     if refused:
         _dc_send_msg_with_stats(bot, accid, sender_chat_id, MsgData(text="Notification backlog full: not everyone received it."))
         return False
@@ -3034,7 +3130,7 @@ def send_command(bot, accid, event):
     else:
         message = rest
 
-    if _publish_from_chat(bot, accid, topic, message, msg.chat_id, title=title) is not False:
+    if _publish_from_chat(bot, accid, topic, message, msg.chat_id, title=title, from_id=msg.from_id) is not False:
         confirm_sent(bot, accid, msg, topic, f"title: {title}" if title else "")
 
 
@@ -3067,9 +3163,10 @@ NO_FINGERPRINT_TEXT = "❌ Cannot read your key fingerprint, write to me once mo
 
 
 def channel_owner(bot, accid, contact_id) -> str | None:
-    """Owner key of a channel: the sender's key fingerprint (uppercase hex, no colons or spaces),
-    the same person on every bot account. None if there is no single readable key; callers
-    refuse then and never fall back to the contact id or address. One RPC per command."""
+    """The key that owns a channel or counts a user's subscriptions: the sender's key fingerprint
+    (uppercase hex, no colons or spaces), the same person on every bot account. None if there is no
+    single readable key; callers refuse then and never fall back to the contact id or address.
+    One RPC per command."""
     fp = _get_contact_fingerprint(bot, accid, contact_id)
     if not isinstance(fp, str):
         return None
@@ -3092,16 +3189,19 @@ def random_channel_topic() -> str:
     return "".join(secrets.choice(CHANNEL_TOPIC_ALPHABET) for _ in range(12))
 
 
-def choose_channel_topic(name: str, topic: str | None):
+def choose_channel_topic(name: str, topic: str | None, allow_reserved: bool = False):
     """(topic, error). An explicit topic must be valid and free; else the name if it is a free
-    valid topic; else a random one. Free = no channel and no subscribers."""
+    valid topic; else a random one. Free = no channel and no subscribers, and not reserved (unless
+    allow_reserved: the administrator)."""
+    def reserved(candidate):
+        return candidate in RESERVED_TOPICS and not allow_reserved
     if topic is not None:
         if not valid_topic(topic):
             return None, "❌ Invalid topic name (1–64 letters, digits, _, . or -)"
-        if database.topic_in_use(topic):
+        if reserved(topic) or database.topic_in_use(topic):
             return None, f"❌ Topic `{topic}` is already in use. Pick another one or leave it out for a random topic."
         return topic, None
-    if valid_topic(name) and not database.topic_in_use(name):
+    if valid_topic(name) and not reserved(name) and not database.topic_in_use(name):
         return name, None
     for _ in range(5):
         candidate = random_channel_topic()
@@ -3143,7 +3243,9 @@ def newchannel_command(bot, accid, event):
         _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ Too many new channels. Try again in a minute."))
         return
 
-    topic, error = choose_channel_topic(name, topic)
+    # the admin check costs an RPC: only for a reserved name
+    allow_reserved = (topic or name) in RESERVED_TOPICS and _is_dc_admin(bot, accid, msg.from_id)
+    topic, error = choose_channel_topic(name, topic, allow_reserved)
     if error:
         _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=error))
         return
@@ -3296,11 +3398,41 @@ def rmaccount_command(bot, accid, event):
             bot.rpc.remove_account(target_aid)
         else:
             bot.rpc.delete_account(target_aid)
+        database.drop_account(target_aid)  # its chats are gone with it
         clear_index_cache()
         forget_chat_route()  # chat ids are per account: routes through the removed account are void
         _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=f"✅ Account {target_aid} has been successfully deleted."))
     except Exception as e:
         _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=f"❌ Failed to delete account {target_aid}: {e}"))
+
+def _subscribe_chat(bot, accid, msg, topic):
+    """Subscribes the message's chat within the caps (the administrator has none). True: added,
+    False: it was already subscribed, None: refused and the sender was told why.
+
+    The per-user cap counts by the sender's key fingerprint. Without a readable key it cannot be
+    applied, so nothing is subscribed (as with /newchannel); with the cap off (0) the subscription
+    is stored without an owner. One RPC per command."""
+    added_by = channel_owner(bot, accid, msg.from_id)
+    if not added_by and SUBSCRIPTIONS_MAX_PER_USER:
+        _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=NO_FINGERPRINT_TEXT))
+        return None
+    try:
+        try:
+            return database.subscribe(msg.chat_id, topic, accid, added_by,
+                                      SUBSCRIBERS_MAX_PER_TOPIC, SUBSCRIPTIONS_MAX_PER_USER)
+        except database.SubscriptionLimit:
+            if _is_dc_admin(bot, accid, msg.from_id):  # an RPC, so only once a cap is reached
+                return database.subscribe(msg.chat_id, topic, accid, added_by)
+            raise
+    except database.SubscriptionLimit as limit:
+        if limit.kind == "topic":
+            text = "❌ This topic has reached its limit of subscribed chats."
+        else:
+            text = (f"❌ You have reached the limit of {SUBSCRIPTIONS_MAX_PER_USER} subscriptions. "
+                    f"Remove one with /unsub <topic> first.")
+        _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=text))
+        return None
+
 
 @dc_cli.on(events.NewMessage(command="/sub"))
 def sub_command(bot, accid, event):
@@ -3311,9 +3443,10 @@ def sub_command(bot, accid, event):
         _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="Usage: /sub <topic> (1–64 letters, digits, _, . or -)"))
         return
         
-    if database.subscribe(msg.chat_id, topic):
+    added = _subscribe_chat(bot, accid, msg, topic)
+    if added:
         react_or_reply(bot, accid, msg, "✅", topic, f"✅ Subscribed to '{topic}'")
-    else:
+    elif added is not None:
         react_or_reply(bot, accid, msg, "ℹ️", topic, f"ℹ️ Already subscribed to '{topic}'")
 
 @dc_cli.on(events.NewMessage(command="/unsub"))
@@ -3325,8 +3458,8 @@ def unsub_command(bot, accid, event):
         _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="Usage: /unsub <topic>"))
         return
         
-    if database.unsubscribe(msg.chat_id, topic):
-        forget_chat_route(msg.chat_id)
+    if database.unsubscribe(msg.chat_id, topic, accid):
+        forget_chat_route((accid, msg.chat_id))
         react_or_reply(bot, accid, msg, "🔕", topic, f"✅ Unsubscribed from '{topic}'")
     else:
         react_or_reply(bot, accid, msg, "ℹ️", topic, f"ℹ️ You were not subscribed to '{topic}'")
@@ -3334,7 +3467,7 @@ def unsub_command(bot, accid, event):
 @dc_cli.on(events.NewMessage(command="/list"))
 def list_command(bot, accid, event):
     msg = event.msg
-    topics = database.get_subscriptions(msg.chat_id)
+    topics = database.get_subscriptions(msg.chat_id, accid)
     
     if not topics:
         _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="You are not subscribed to any topics."))
@@ -3348,7 +3481,7 @@ def list_command(bot, accid, event):
 @dc_cli.on(events.NewMessage(command="/last"))
 def last_command(bot, accid, event):
     msg = event.msg
-    topics = database.get_subscriptions(msg.chat_id)
+    topics = database.get_subscriptions(msg.chat_id, accid)
     
     if not topics:
         _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="You are not subscribed to any topics, so there are no notifications."))
@@ -3419,6 +3552,17 @@ def stats_command(bot, accid, event):
         reply += "\n\n" + backlog_status()
     _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=reply))
 
+def valid_bot_url(url: str) -> bool:
+    """An http(s) address with a host and none of the characters that have no place in one."""
+    if any(ch.isspace() or ch in "<>\"'`\\" or unicodedata.category(ch) == "Cc" for ch in url):
+        return False
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except ValueError:
+        return False
+    return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+
+
 @dc_cli.on(events.NewMessage(command="/url"))
 def url_command(bot, accid, event):
     msg = event.msg
@@ -3432,6 +3576,10 @@ def url_command(bot, accid, event):
         _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=f"ℹ️ Current Bot URL: {current_url}"))
         return
     
+    if not valid_bot_url(url):
+        _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ Usage: /url https://your.domain"))
+        return
+
     database.set_config("bot_url", url)
     clear_index_cache()
     _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=f"✅ Bot URL updated to: {url}"))
