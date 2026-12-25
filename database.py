@@ -1,6 +1,7 @@
 import collections
 import os
 import re
+import secrets
 import sqlite3
 import threading
 import time
@@ -140,6 +141,8 @@ def init_db():
 
             # Add indexes to prevent full table scans during cleanup
             cursor.execute('CREATE INDEX IF NOT EXISTS idx_notifications_topic ON notifications(topic)')
+            # catch-up by time within the requested topics (get_messages_since_multi)
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_notifications_topic_created ON notifications(topic, created_at)')
             cursor.execute('CREATE INDEX IF NOT EXISTS idx_notifications_created_at ON notifications(created_at)')
             cursor.execute('CREATE INDEX IF NOT EXISTS idx_notifications_up ON notifications(created_at) WHERE up = 1')
 
@@ -533,7 +536,13 @@ def message_id(rowid: int, created_at: int) -> str:
     return f"m{rowid}t{created_at}"
 
 
+def unstored_message_id(created_at: int) -> str:
+    """The id of a message that is only delivered live. In `since` it means its time."""
+    return f"t{created_at}x{secrets.token_hex(4)}"
+
+
 _SINCE_MARKER_RE = re.compile(r"m([0-9]{1,18})t([0-9]{1,18})")
+_SINCE_UNSTORED_RE = re.compile(r"t([0-9]{1,18})x[0-9a-f]{8}")  # see unstored_message_id
 _SINCE_OLD_LIVE_ID_RE = re.compile(r"ntfy-([0-9]{13})")  # ids of live messages before 1.9.1 (milliseconds)
 # "10m", "2h", "30s", a row number (message ids before 1.9.1) or a unix time
 _SINCE_RE = re.compile(r"([0-9]{1,12})([smh]?)")
@@ -549,6 +558,9 @@ def parse_since(value: str | None, default: str = "all") -> tuple:
     match = _SINCE_MARKER_RE.fullmatch(value)
     if match:
         return ("after", int(match.group(1)), int(match.group(2)))
+    match = _SINCE_UNSTORED_RE.fullmatch(value)
+    if match:
+        return ("time", int(match.group(1)))
     match = _SINCE_OLD_LIVE_ID_RE.fullmatch(value)
     if match:
         return ("time", int(match.group(1)) // 1000)
@@ -596,26 +608,27 @@ def get_messages_since_multi(topics: list[str], since: tuple, limit: int = HISTO
     and UnifiedPush messages each have half of the limit, and what one kind does not use the other gets."""
     if not topics or since[0] == "none":
         return []
-    where = f"topic IN ({','.join(['?'] * len(topics))})"
+    asked = f"SELECT id, up FROM notifications WHERE topic IN ({','.join(['?'] * len(topics))})"
     params = list(topics)
     if since[0] == "after":
-        # By time as well as by row id: after a restore from a backup row ids start lower again.
-        # "+topic" leaves the topic index alone: what is new since a marker is found by id and time.
-        where = f"+{where} AND (id > ? OR created_at > ?)"
-        params += since[1:]
+        # By time as well as by row id: after a restore from a backup row ids start lower again. Two
+        # queries, because each then finds its rows by an index: nothing of other topics is read, and of
+        # these only what is newer, however old the marker is.
+        asked = f"{asked} AND id > ? UNION {asked} AND created_at > ?"
+        params = [*topics, since[1], *topics, since[2]]
     elif since[0] == "id":
-        where += " AND id > ?"
+        asked += " AND id > ?"
         params.append(since[1])
     elif since[0] == "time":
-        where += " AND created_at >= ?"
+        asked += " AND created_at >= ?"
         params.append(since[1])
     params.append(max(1, min(int(limit), HISTORY_MAX_ROWS)))
     with _lock:
         conn = _connect()
         try:
             conn.row_factory = sqlite3.Row
-            rows = conn.execute(f"SELECT {_SHOWN_COLUMNS} FROM notifications WHERE id IN (SELECT id FROM notifications "
-                                f"WHERE {where} ORDER BY ROW_NUMBER() OVER (PARTITION BY up ORDER BY id DESC) LIMIT ?) "
+            rows = conn.execute(f"SELECT {_SHOWN_COLUMNS} FROM notifications WHERE id IN (SELECT id FROM ({asked}) "
+                                f"ORDER BY ROW_NUMBER() OVER (PARTITION BY up ORDER BY id DESC) LIMIT ?) "
                                 "ORDER BY id", params).fetchall()
             return [dict(r) for r in rows]
         finally:

@@ -47,7 +47,8 @@ import collections
 # Initialize logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger("ntfy_bot")
-VERSION = "1.9.1"
+logging.getLogger("aiohttp.websocket").setLevel(logging.ERROR)  # it logs what clients ask for
+VERSION = "2.0.0"
 # Attachments over 64 KB are not downloaded automatically. Not 1 byte: the core then also defers
 # every plain text message (commands, links) to a one-by-one "download later", which delays replies.
 DOWNLOAD_LIMIT = 65536
@@ -200,6 +201,9 @@ listeners = {} # Pub/Sub for JSON streams
 STREAM_QUEUE_MAX = 100
 STREAM_QUEUE_MAX_BYTES = 512 * 1024  # waiting for one stream
 STREAM_KEEPALIVE_SECONDS = max(5, _env_int("STREAM_KEEPALIVE_SECONDS", 45))  # the ntfy app gives up after 77 s
+STREAM_WRITE_TIMEOUT = 10  # for a client to take what is written to it
+WS_INCOMING_MAX_BYTES = 4096  # one message from a WebSocket client; there is nothing it has to say
+WS_INCOMING_MAX_FRAMES = 100  # between two pings
 STREAM_CHECK_SECONDS = 5  # how soon the slot of a stream whose client is gone is free again
 SUBSCRIBE_TOPICS_MAX = _env_int("SUBSCRIBE_TOPICS_MAX", 150)  # topics in one subscription request
 # History being sent. A client that reads slowly keeps its part in memory, so there is a bound per
@@ -340,9 +344,9 @@ def is_safe_url(url: str, allow_private: bool | None = None) -> tuple[bool, str]
 
     return True, "OK"
 
-def push_to_listeners(topic, payload, rowid=0):
+def push_to_listeners(topic, payload, rowid=None):
     """Hands a message to the open streams of its topic: made into JSON once, one call into the event
-    loop, however many streams there are."""
+    loop, however many streams there are. `rowid` is None for a message that is not stored."""
     streams = tuple(listeners.get(topic, ()))
     logger.debug("push_to_listeners: topic=%s streams=%d", topic_tag(topic), len(streams))
     if not streams or not web_server_loop:
@@ -377,6 +381,16 @@ def store_and_push(topic, title, message, priority, tags=None, click="", attach=
         payload = message_payload(rowid, created_at, topic, message, title, priority, tags, click, attach,
                                   stored.get("encoding"))
         push_to_listeners(topic, payload, rowid)
+    return payload
+
+
+def push_unstored(topic, message, encoding=None):
+    """Hands a message to the open streams only, in the same order as the stored ones. Returns the payload."""
+    with _publish_order:
+        now = int(time.time())
+        payload = message_payload(0, now, topic, message, encoding=encoding)
+        payload["id"] = database.unstored_message_id(now)
+        push_to_listeners(topic, payload)
     return payload
 
 _warned_no_forwarded = set()
@@ -1233,6 +1247,7 @@ UP_CHAT_REFUSAL = ("❌ Topics of this form (`up` and 12 letters or digits) are 
 UP_SEEN_SAVE_SECONDS = 6 * 3600  # "last seen" is written to the database at most this often per topic
 UP_EVICT_AFTER = 86400  # a topic nobody asked for in this time makes room for a new one at a limit
 _up_lock = threading.Lock()
+_up_save_lock = threading.Lock()  # taken before _up_lock and the database's
 _up_topics = {}  # registered topic -> UpTopic
 _up_new_by_ip = collections.OrderedDict()  # owner -> (day, topics registered)
 UP_NEW_BY_IP_MAX = 10000
@@ -1326,18 +1341,24 @@ def up_housekeeping():
         gone = [t for t, e in _up_topics.items() if e.seen < now - 2 * UP_TOPIC_TTL_DAYS * 86400]
         for topic in gone:
             del _up_topics[topic]
-        stale = {t: (e.seen, e.owner) for t, e in _up_topics.items() if e.seen - e.saved >= UP_SEEN_SAVE_SECONDS}
-    _save_up_topics(stale, gone)
+        stale = [t for t, e in _up_topics.items() if e.seen - e.saved >= UP_SEEN_SAVE_SECONDS]
+    _save_up_topics(stale + gone)
 
 
-def _save_up_topics(seen, forget):
-    if not seen and not forget:
+def _save_up_topics(topics):
+    """Brings the database in line with the registry for `topics`, which were added, dropped or seen: one
+    transaction. It writes what is true now, not what was when the caller changed it, and one save at a
+    time, so whichever thread comes last, a registered topic is stored and a dropped one is not."""
+    if not topics:
         return
-    database.up_topics_save(seen, forget)
-    with _up_lock:
-        for topic, (saved, _) in seen.items():
-            if topic in _up_topics:
-                _up_topics[topic].saved = saved
+    with _up_save_lock:
+        with _up_lock:
+            seen = {t: (_up_topics[t].seen, _up_topics[t].owner) for t in topics if t in _up_topics}
+        database.up_topics_save(seen, [t for t in topics if t not in seen])
+        with _up_lock:
+            for topic, (saved, _) in seen.items():
+                if topic in _up_topics:
+                    _up_topics[topic].saved = saved
 
 
 def _touch_up_topics(topics):
@@ -1399,7 +1420,7 @@ class _UpRoom:
 
 def _admit_up_topics(topics, owner):
     """Registers the UnifiedPush topics a client subscribes to, as many as the limits allow. Returns
-    (new topics to store, topics dropped to make room, number of topics left unregistered)."""
+    (topics added or dropped to make room, for _save_up_topics; number of topics left unregistered)."""
     now = int(time.time())
     today = now // 86400
     with _up_lock:
@@ -1413,7 +1434,7 @@ def _admit_up_topics(topics, owner):
             if entry.owner != owner:
                 moved.append(entry)
         if not new and not moved:
-            return {}, [], 0
+            return [], 0
         held = collections.Counter(entry.owner for entry in _up_topics.values())
         for entry in moved:  # the phone is at another address now
             if held[owner] < UP_TOPICS_PER_IP:
@@ -1423,7 +1444,7 @@ def _admit_up_topics(topics, owner):
         day, used = _up_new_by_ip.get(owner, (today, 0))
         if day != today:
             used = 0
-        stored, dropped, room = {}, [], None
+        added, dropped, room = [], [], None
         for topic in new[:max(0, UP_NEW_TOPICS_PER_IP_DAY - used)]:
             own_limit = held[owner] >= UP_TOPICS_PER_IP
             if own_limit or len(_up_topics) >= UP_TOPICS_MAX:
@@ -1435,13 +1456,13 @@ def _admit_up_topics(topics, owner):
                 dropped.append(victim)
             _up_topics[topic] = UpTopic(now, owner)
             held[owner] += 1
-            stored[topic] = (now, owner)
-        if stored:
-            _up_new_by_ip[owner] = (today, used + len(stored))
+            added.append(topic)
+        if added:
+            _up_new_by_ip[owner] = (today, used + len(added))
             _up_new_by_ip.move_to_end(owner)
             if len(_up_new_by_ip) > UP_NEW_BY_IP_MAX:
                 _up_new_by_ip.popitem(last=False)
-    return stored, dropped, len(new) - len(stored)
+    return added + dropped, len(new) - len(added)
 
 
 def _has_up_token(request) -> bool:
@@ -1465,33 +1486,51 @@ def _refuse_push(reason, status, text):
     return web.Response(status=status, text=text, headers={"Retry-After": "60"} if status == 429 else None)
 
 
-async def handle_up_post(request, topic, ip):
-    """A push from an app server (POST or PUT, any content type, no token: the server has none). The
-    body goes to the phone unchanged; nothing is sent to Delta Chat. Costs one database transaction,
-    and a refused one none."""
-    source = _up_source(ip)
+def _refuse_sender(source):
+    """The limit per sending address, charged for every request, as a refusal or None."""
     if not _hit(f"up-ip:{source}", UP_RATE_PER_IP):
         return _refuse_push("limited", 429, "Push rate limit exceeded")
+    return None
+
+
+def _refuse_topic(topic):
+    """Why nobody would get a push to this topic, as a refusal, or None."""
+    if topic in listeners:  # a phone that is connected gets its pushes, whatever the registry says
+        return None
     entry = _up_topics.get(topic)
-    if topic not in listeners:  # a phone that is connected gets its pushes, whatever the registry says
-        if entry is None:
-            # Not a 4xx: some app servers delete the subscription then, and the phone may just not have connected yet
-            return _refuse_push("unknown", 507, "No phone has subscribed to this UnifiedPush topic")
-        if entry.seen < time.time() - UP_TOPIC_TTL_DAYS * 86400:
-            return _refuse_push("expired", 410, "UnifiedPush topic expired: no subscriber for too long")
+    if entry is None:
+        # Not a 4xx: some app servers delete the subscription then, and the phone may just not have connected yet
+        return _refuse_push("unknown", 507, "No phone has subscribed to this UnifiedPush topic")
+    if entry.seen < time.time() - UP_TOPIC_TTL_DAYS * 86400:
+        return _refuse_push("expired", 410, "UnifiedPush topic expired: no subscriber for too long")
+    return None
+
+
+async def _read_push(request):
+    """(the body, None) or (None, refusal)."""
     try:
-        raw = await asyncio.wait_for(read_body(request, UP_MAX_BYTES), BODY_READ_TIMEOUT)
+        return await asyncio.wait_for(read_body(request, UP_MAX_BYTES), BODY_READ_TIMEOUT), None
     except BodyTooLarge:
-        return _refuse_push("body", 413, f"A push can have at most {UP_MAX_BYTES} bytes")
+        return None, _refuse_push("body", 413, f"A push can have at most {UP_MAX_BYTES} bytes")
     except asyncio.TimeoutError:
-        return _refuse_push("body", 408, "Request body too slow")
+        return None, _refuse_push("body", 408, "Request body too slow")
+
+
+async def _accept_push(topic, source, raw):
+    """Stores a push and hands it to the phone: one database transaction. For a topic that is not
+    registered (its phone is connected, see serve_subscription) nothing is stored: what is kept is limited
+    by the registry. Returns (payload, None) or (None, refusal)."""
+    refusal = _refuse_topic(topic)  # again: the phone may have left while the body was read
+    if refusal is not None:
+        return None, refusal
     # The shared limits are charged only for a push that is otherwise accepted, and in shares: a few
     # busy senders cannot use up what the others need. No await in between, so nothing is counted twice.
     if (not _fair_share(_hits(f"up-sent:{source}"), _hits("up-all"), UP_RATE_TOTAL)
             or not _hit(f"up-topic:{topic}", UP_TOPIC_RATE_MAX)):
-        return _refuse_push("limited", 429, "Push rate limit exceeded")
+        return None, _refuse_push("limited", 429, "Push rate limit exceeded")
     _hit(f"up-sent:{source}", UP_RATE_TOTAL)
     _hit("up-all", UP_RATE_TOTAL)
+    entry = _up_topics.get(topic)
     if entry is not None:
         entry.pushed = True
     encoding = None
@@ -1499,10 +1538,112 @@ async def handle_up_post(request, topic, ip):
         message = raw.decode("utf-8") or "triggered"
     except UnicodeDecodeError:
         message, encoding = base64.b64encode(raw).decode("ascii"), "base64"
-    payload = await asyncio.get_running_loop().run_in_executor(
-        None, lambda: store_and_push(topic, "", message, 0, up=True, encoding=encoding, keep=UP_HISTORY_PER_TOPIC))
+
+    def deliver():
+        if entry is None:
+            return push_unstored(topic, message, encoding)
+        return store_and_push(topic, "", message, 0, up=True, encoding=encoding, keep=UP_HISTORY_PER_TOPIC)
+    payload = await asyncio.get_running_loop().run_in_executor(None, deliver)
     up_counts.add("accepted")
+    return payload, None
+
+
+async def handle_up_post(request, topic, ip):
+    """A push from an app server (POST or PUT, any content type, no token: the server has none). The
+    body goes to the phone unchanged; nothing is sent to Delta Chat. Costs one database transaction,
+    and a refused one none."""
+    source = _up_source(ip)
+    refusal = _refuse_sender(source) or _refuse_topic(topic)
+    if refusal is None:
+        raw, refusal = await _read_push(request)
+    if refusal is None:
+        payload, refusal = await _accept_push(topic, source, raw)
+    if refusal is not None:
+        return refusal
     return web.json_response({key: payload[key] for key in ("id", "time", "event", "topic")})
+
+
+# ---- Matrix push gateway: a homeserver posts here, the push goes to the UnifiedPush topic it names ----
+
+_public_url_cache = (0.0, None)
+
+
+def _read_public_url():
+    global _public_url_cache
+    _public_url_cache = (time.monotonic(), database.get_config("bot_url") or "")
+
+
+async def _public_url():
+    """The address set with /url, or None: read from the database at most every 30 seconds, off the loop."""
+    if _public_url_cache[1] is None or time.monotonic() - _public_url_cache[0] > 30:
+        await asyncio.get_running_loop().run_in_executor(None, _read_public_url)
+    return _public_url_cache[1] or None
+
+
+def _split_address(url):
+    """((scheme, host), path) of an address, for comparing; None if it is not one."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return None
+    return (parts.scheme.lower(), parts.netloc.lower()), parts.path
+
+
+def matrix_pushkey(raw):
+    """The pushkey of the first device in a Matrix push notification (there is one in practice; ntfy reads
+    only the first too), or None if this is not one."""
+    try:
+        pushkey = json.loads(raw)["notification"]["devices"][0]["pushkey"]
+    except (ValueError, KeyError, IndexError, TypeError, RecursionError):
+        return None
+    return pushkey if isinstance(pushkey, str) and pushkey else None
+
+
+def topic_of_pushkey(pushkey, public_url):
+    """The UnifiedPush topic on this bot that a pushkey (the endpoint the app got) names, or None. The
+    address is only compared, never requested."""
+    own, given = _split_address(public_url), _split_address(pushkey)
+    if own is None or given is None or own[0] != given[0]:
+        return None
+    base = own[1].rstrip("/") + "/"
+    topic = given[1][len(base):]
+    return topic if given[1].startswith(base) and is_up_topic(topic) else None
+
+
+async def handle_matrix_gateway(request):
+    """GET: tells an app that this server is a Matrix push gateway. POST: a notification from a homeserver;
+    the whole body is the push. `rejected` makes the homeserver delete the pusher, so it is used only for a
+    pushkey that will never work here; other failures are status codes, after which it tries again."""
+    if not UNIFIEDPUSH_ENABLED:
+        return web.Response(status=404)
+    if request.method != "POST":
+        if not check_rate_limit(request, bucket="web_view", max_requests=120, window_seconds=60):
+            return web.Response(status=429, headers={"Retry-After": "60"})
+        return web.json_response({"unifiedpush": {"gateway": "matrix"}})
+    source = _up_source(_ip_bucket(get_client_ip(request)))
+    refusal = _refuse_sender(source)
+    if refusal is not None:
+        return refusal
+    raw, refusal = await _read_push(request)
+    if refusal is not None:
+        return refusal
+    pushkey = matrix_pushkey(raw)
+    if pushkey is None:
+        return _refuse_push("body", 400, "Not a Matrix push notification")
+    public_url = await _public_url()
+    if public_url is None:
+        log_throttled(logging.WARNING, "matrix-url", "Matrix push refused: set the bot's public address with /url")
+        return web.Response(status=503, text="The public address of this server is not set")
+    topic = topic_of_pushkey(pushkey, public_url)
+    if topic is None:
+        up_counts.add("unknown")
+        return web.json_response({"rejected": [pushkey]})
+    refusal = _refuse_topic(topic)
+    if refusal is None:
+        _, refusal = await _accept_push(topic, source, raw)
+    if refusal is None:
+        return web.json_response({"rejected": []})
+    return web.json_response({"rejected": [pushkey]}) if refusal.status == 410 else refusal
 
 
 def up_status():
@@ -2706,10 +2847,152 @@ def _history_chunks(topics, since):
     return (rows[-1]["id"] if rows else 0), chunks
 
 
+class JsonLines:
+    """A subscription as one JSON object a line (GET /<topics>/json)."""
+
+    def __init__(self, request):
+        self.request = request
+        self.response = web.StreamResponse(headers={
+            'Content-Type': 'application/x-ndjson; charset=utf-8', 'Cache-Control': 'no-cache',
+            'Connection': 'keep-alive', 'Access-Control-Allow-Origin': '*',
+            'X-Accel-Buffering': 'no'})  # nginx: pass each line on at once
+
+    @property
+    def gone(self):
+        return self.request.transport is None
+
+    async def start(self):
+        await self.response.prepare(self.request)
+
+    async def send(self, lines):
+        # asyncio.timeout, not wait_for: that one loses a cancellation on Python 3.11 when the write has just finished
+        async with asyncio.timeout(STREAM_WRITE_TIMEOUT):
+            await self.response.write(lines)
+
+    async def keepalive(self, topics):
+        await self.send(_json_line({"event": "keepalive", "time": int(time.time()), "topic": topics}))
+
+    async def too_slow(self):
+        await self.send(_json_line({"event": "close", "message": "too slow"}))
+        await self.finish(STREAM_WRITE_TIMEOUT)
+
+    def _write_through(self):
+        """From here on a write waits until the system has taken all of it, not all but the last 64 KB."""
+        if self.request.transport is not None:
+            self.request.transport.set_write_buffer_limits(0)
+
+    async def finish(self, seconds=HISTORY_SEND_TIMEOUT):
+        """Ends the response once the client has taken it, or fails after `seconds`: the end is not left to
+        aiohttp, which would wait without a limit."""
+        self._write_through()
+        async with asyncio.timeout(seconds):
+            await self.response.write_eof()
+            await self.request.writer.drain()  # write_eof does not wait for an HTTP/1.0 client
+        if self.request.transport is not None:
+            self.request.transport.set_write_buffer_limits()  # the connection can serve another request
+
+    def abort(self):
+        """Drops the connection and what is still to be written. Without it both would stay for as long as
+        the client does not read."""
+        if self.request.transport is not None:
+            self.request.transport.abort()
+
+    def stop(self):
+        pass
+
+
+class WebSocketFrames(JsonLines):
+    """The same as one WebSocket text message per JSON object (GET /<topics>/ws), with pings for keepalives.
+
+    The ntfy app reconnects after a broken connection, but not after a close message (only once its own ping
+    fails, minutes later). So a stream never ends with one, unless the client breaks the protocol."""
+
+    def __init__(self, request):
+        self.request = request
+        # No compression: it takes some 300 KB of memory per connection. Pings are answered in _read.
+        self.response = web.WebSocketResponse(autoping=False, compress=False, max_msg_size=WS_INCOMING_MAX_BYTES,
+                                              timeout=STREAM_WRITE_TIMEOUT)
+        self.reader = None
+        self.heard = True
+        self.incoming = 0
+        self.ending = False
+
+    @property
+    def gone(self):
+        return self.request.transport is None or self.reader.done()
+
+    async def start(self):
+        await self.response.prepare(self.request)
+        self.reader = asyncio.ensure_future(self._read())
+        await asyncio.sleep(0)  # it is reading from now on
+
+    async def _read(self):
+        """Until the client is gone: notes that it is alive, answers pings, ignores everything else. If the
+        client ends the connection, or breaks the rules, it is dropped: the rest may stay unread."""
+        try:
+            while self.incoming <= WS_INCOMING_MAX_FRAMES:
+                message = await self.response.receive()
+                if message.type in (web.WSMsgType.CLOSING, web.WSMsgType.CLOSED):
+                    return  # ended by finish(), or lost
+                if message.type in (web.WSMsgType.CLOSE, web.WSMsgType.ERROR):
+                    break
+                self.heard = True
+                self.incoming += 1
+                if message.type == web.WSMsgType.PING and not self.ending:  # nothing follows a close message
+                    async with asyncio.timeout(STREAM_WRITE_TIMEOUT):
+                        await self.response.pong(message.data)
+        except (ConnectionError, asyncio.TimeoutError):
+            if self.ending:  # finish() waits longer for the client than a pong does
+                return
+        self.abort()
+
+    async def send(self, lines):
+        async with asyncio.timeout(STREAM_WRITE_TIMEOUT):
+            for line in lines.splitlines():  # JSON text has no line breaks of its own
+                await self.response.send_frame(line, web.WSMsgType.TEXT)
+
+    async def keepalive(self, topics):
+        if not self.heard:  # not even a pong since the last ping
+            raise ConnectionResetError
+        self.heard = False
+        self.incoming = 0
+        async with asyncio.timeout(STREAM_WRITE_TIMEOUT):
+            await self.response.ping()
+
+    async def too_slow(self):
+        self.abort()
+
+    async def finish(self, seconds=HISTORY_SEND_TIMEOUT):  # a poll: here the client expects the end
+        self.ending = True
+        self._write_through()
+        async with asyncio.timeout(seconds):
+            await self.response.close()
+        self.abort()  # delivered: what is left is the client's side of the closing
+
+    def stop(self):
+        if self.reader is not None:
+            self.reader.cancel()
+
+
+def _json_line(payload):
+    return json.dumps(payload).encode('utf-8') + b'\n'
+
+
 async def handle_ntfy_json(request):
-    """GET /<topic>[,<topic>...]/json: one JSON object a line. A stream first joins the listeners and
-    then reads the history, so nothing published in between is lost; what is in both is sent once.
-    Refusals come before the response starts: the ntfy app reconnects at once after a clean close."""
+    return await serve_subscription(request, JsonLines(request))
+
+
+async def handle_ntfy_ws(request):
+    channel = WebSocketFrames(request)
+    if not channel.response.can_prepare(request):
+        return web.Response(status=400, text="This address is for WebSocket connections")
+    return await serve_subscription(request, channel)
+
+
+async def serve_subscription(request, channel):
+    """GET /<topic>[,<topic>...]/json or /ws. A stream first joins the listeners and then reads the
+    history, so nothing published in between is lost; what is in both is sent once. Refusals come before
+    the response starts: the ntfy app reconnects at once after a clean close."""
     global _stream_total
     if not check_rate_limit(request, bucket="json_stream", max_requests=60):
         return web.Response(status=429, headers={"Retry-After": "60"})
@@ -2734,19 +3017,6 @@ async def handle_ntfy_json(request):
                 return web.Response(status=429, headers={"Retry-After": "30"})
             _stream_total += 1
             _stream_counts[ip] = _stream_counts.get(ip, 0) + 1
-    response = web.StreamResponse(headers={
-        'Content-Type': 'application/x-ndjson; charset=utf-8', 'Cache-Control': 'no-cache',
-        'Connection': 'keep-alive', 'Access-Control-Allow-Origin': '*',
-        'X-Accel-Buffering': 'no'})  # nginx: pass each line on at once
-
-    # asyncio.timeout, not wait_for: that one loses a cancellation on Python 3.11 when the write has just finished
-    async def write_raw(data):
-        async with asyncio.timeout(10):
-            await response.write(data)
-
-    async def write(payload):
-        await write_raw(json.dumps(payload).encode('utf-8') + b'\n')
-
     try:
         if not poll:
             stream = Stream(ip)
@@ -2754,14 +3024,14 @@ async def handle_ntfy_json(request):
                 listeners.setdefault(topic, []).append(stream)
         # Pushes are accepted from here on, so the stream has to be listening already
         if up_topics:
-            stored, dropped, unregistered = _admit_up_topics(up_topics, _up_owner(ip))
+            changed, unregistered = _admit_up_topics(up_topics, _up_owner(ip))
             if unregistered:
                 # Never a refusal: the same connection carries ordinary topics and registered ones, and the
                 # others get their pushes too while the phone is connected. The app asks again every hour.
                 up_counts.add("unregistered", unregistered)
                 log_throttled(logging.WARNING, "up-registry", "UnifiedPush topics left unregistered: limit reached")
-            if stored or dropped:
-                await loop.run_in_executor(None, _save_up_topics, stored, dropped)
+            if changed:
+                await loop.run_in_executor(None, _save_up_topics, changed)
         sent_rowid, history = 0, collections.deque()
         if since[0] != "none":
             sent_rowid, history = await loop.run_in_executor(None, _history_chunks, topics, since)
@@ -2773,44 +3043,47 @@ async def handle_ntfy_json(request):
             unsent = size
             _count_unsent(ip, size)
 
-        await response.prepare(request)
-        await write({"id": f"ntfy-{int(time.time()*1000)}", "time": int(time.time()),
-                     "event": "open", "topic": requested})
+        await channel.start()
+        await channel.send(_json_line({"id": f"ntfy-{int(time.time()*1000)}", "time": int(time.time()),
+                                       "event": "open", "topic": requested}))
         async with asyncio.timeout(HISTORY_SEND_TIMEOUT):
             while history:
                 chunk = history.popleft()
-                await write_raw(chunk)
+                await channel.send(chunk)
                 unsent -= len(chunk)
                 _count_unsent(ip, -len(chunk))
         if poll:
-            return response
+            await channel.finish()
+            return channel.response
         keepalive_at = loop.time() + STREAM_KEEPALIVE_SECONDS
         while True:
             if stream.dropped:
-                await write({"event": "close", "message": "too slow"})
+                await channel.too_slow()
                 break
+            wait = keepalive_at - loop.time()
+            if wait <= 0:
+                await channel.keepalive(requested)
+                keepalive_at = loop.time() + STREAM_KEEPALIVE_SECONDS
+                continue
             try:
-                async with asyncio.timeout(min(STREAM_CHECK_SECONDS, keepalive_at - loop.time())):
+                async with asyncio.timeout(min(STREAM_CHECK_SECONDS, wait)):
                     item = await stream.q.get()
             except asyncio.TimeoutError:
-                if request.transport is None:  # the client is gone
+                if channel.gone:
                     break
-                if loop.time() < keepalive_at:
-                    continue
-                await write({"event": "keepalive", "time": int(time.time()), "topic": requested})
-            else:
-                if stream.dropped:
-                    continue
-                rowid, line = item
-                stream.queued_bytes -= len(line)
-                if rowid <= sent_rowid:
-                    continue  # already sent from the history
-                await write_raw(line)
-            keepalive_at = loop.time() + STREAM_KEEPALIVE_SECONDS
+                continue
+            if stream.dropped:
+                continue
+            rowid, line = item
+            stream.queued_bytes -= len(line)
+            if rowid is None or rowid > sent_rowid:  # else already sent from the history
+                await channel.send(line)
     except (asyncio.CancelledError, ConnectionError, asyncio.TimeoutError):
         if stream:
             stream.dropped = True
+        channel.abort()
     finally:
+        channel.stop()
         _count_unsent(ip, -unsent)
         if stream:
             for topic in topics:
@@ -2824,7 +3097,7 @@ async def handle_ntfy_json(request):
                 _stream_counts[ip] -= 1
                 if not _stream_counts[ip]:
                     del _stream_counts[ip]
-    return response
+    return channel.response
 
 
 def _count_unsent(ip, size):
@@ -2880,7 +3153,10 @@ def build_app():
     app.router.add_post('/{topic}', handle_ntfy_post)
     app.router.add_put('/', handle_ntfy_post)
     app.router.add_put('/{topic}', handle_ntfy_post)
+    app.router.add_get('/_matrix/push/v1/notify', handle_matrix_gateway)
+    app.router.add_post('/_matrix/push/v1/notify', handle_matrix_gateway)
     app.router.add_get('/{topic}/json', handle_ntfy_json)
+    app.router.add_get('/{topic}/ws', handle_ntfy_ws)
     app.router.add_get('/{topic}/auth', handle_topic_auth)
     app.router.add_get('/{topic}', handle_topic_view)
     return app
@@ -4066,6 +4342,8 @@ def url_command(bot, accid, event):
 
     database.set_config("bot_url", url)
     clear_index_cache()
+    global _public_url_cache
+    _public_url_cache = (0.0, None)
     _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=f"✅ Bot URL updated to: {url}"))
 
 @dc_cli.on(events.NewMessage(command="/transports"))

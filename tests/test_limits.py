@@ -14,6 +14,7 @@ def request(remote='203.0.113.1', headers=None, query=None):
     req.match_info = {'topic': 'limits'}
     req.path = '/limits'
     fakes.set_body(req, b'hello')
+    req.writer.drain = AsyncMock()
     return req
 
 
@@ -69,6 +70,7 @@ class TestStreams(unittest.IsolatedAsyncioTestCase):
         self.response = MagicMock()
         self.response.prepare = AsyncMock()
         self.response.write = AsyncMock()
+        self.response.write_eof = AsyncMock()
         self.patcher = patch('bot.web.StreamResponse', return_value=self.response)
         self.patcher.start()
         self.addCleanup(self.patcher.stop)

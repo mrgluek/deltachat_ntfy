@@ -3,10 +3,12 @@ import asyncio
 import json
 import logging
 import os
+import socket
 import tempfile
 import unittest
 from unittest.mock import patch
 
+from aiohttp import TCPConnector, WSMsgType
 from aiohttp.test_utils import TestClient, TestServer
 
 import bot
@@ -53,7 +55,7 @@ class HttpCase(unittest.IsolatedAsyncioTestCase):
         database.init_db()
         self.forget()
         self.addCleanup(self.forget)
-        self.client = TestClient(TestServer(bot.build_app()))
+        self.client = TestClient(TestServer(bot.build_app()), connector=TCPConnector(limit=0))
         await self.client.start_server()
         self.addAsyncCleanup(self.client.close)
 
@@ -101,3 +103,57 @@ class HttpCase(unittest.IsolatedAsyncioTestCase):
                 return
             await asyncio.sleep(0.01)
         self.fail("condition not reached")
+
+
+class Frames(Lines):
+    """An open /ws stream, read like Lines."""
+
+    class Drop:
+        def __init__(self, ws):
+            self.ws = ws
+
+        def close(self):
+            """The network is gone: no close message."""
+            self.ws._response.close()
+
+    def __init__(self, ws):
+        super().__init__(self.Drop(ws))
+        self.ws = ws
+
+    async def next(self, timeout=3, skip=("open",)):
+        while True:
+            message = await self.ws.receive(timeout=timeout)
+            if message.type != WSMsgType.TEXT:
+                raise EOFError(message)
+            event = json.loads(message.data)
+            if event["event"] not in skip:
+                return event
+
+
+class OverWebSocket:
+    """Mixed into an HttpCase, runs its tests with /ws streams."""
+
+    async def stream(self, topics, since=None, ip="198.51.100.7", headers=None, **options):
+        ws = await self.client.ws_connect(f"/{topics}/ws", params={} if since is None else {"since": since},
+                                          headers={"X-Forwarded-For": ip, **(headers or {})}, **options)
+        self.addAsyncCleanup(ws.close)
+        frames = Frames(ws)
+        self.assertEqual((await frames.next(skip=()))["event"], "open")
+        return frames
+
+
+CLOSE_FRAME = b"\x88\x82\x00\x00\x00\x00\x03\xe8"  # masked, code 1000
+PING_FRAME = b"\x89\x80\x00\x00\x00\x00"
+
+
+async def silent_peer(server, path, websocket=False, version="1.1"):
+    """A client that sends its request and then never reads."""
+    sock = socket.socket()
+    sock.setblocking(False)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    loop = asyncio.get_running_loop()
+    await loop.sock_connect(sock, (server.host, server.port))
+    upgrade = ("Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n"
+               "Sec-WebSocket-Key: MDEyMzQ1Njc4OWFiY2RlZg==\r\n") if websocket else ""
+    await loop.sock_sendall(sock, f"GET {path} HTTP/{version}\r\nHost: x\r\n{upgrade}\r\n".encode())
+    return sock
