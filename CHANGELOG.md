@@ -35,6 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Quote reply to a notification: one more `get_message` RPC.
 - First start only: with one account, no RPC and two transactions; with several, one chat lookup per chat subscribed before this version.
 - A first delivery to a chat now costs one chat lookup on its own account and no account-list call.
+- Measured with `tests/bench_publish.py` (1,000 generated subscriptions, fake RPC, Python 3.12), 1.8.1 and 1.9.0 alike: a POST to a topic with 300 chats costs 2 database connections the first time and 1 after that, and 300 sends; CPU 5-6 ms per POST in both.
 
 ## [1.8.1] - 2026-12-19
 
