@@ -181,7 +181,7 @@ Docker Compose passes every setting in this README to the container (`docker-com
 | `RESERVED_TOPICS` | Comma-separated reserved topics, replacing the default list; `none` reserves nothing | `announcements,stats`, plus `changelog` when `RESERVED_TOKEN` is set |
 | `PROXY_SECRET` | When set, forwarded client addresses are read only from requests with this value in `X-Proxy-Secret` | *(empty: off)* |
 | `SUBSCRIBERS_MAX_PER_TOPIC` | Chats subscribed to one topic (the admin may exceed it); `0` no limit | `300` |
-| `SUBSCRIPTIONS_MAX_PER_USER` | Subscriptions one user can make with `/sub` or a topic link, over all chats (the admin has no limit); `0` no limit | `50` |
+| `SUBSCRIPTIONS_MAX_PER_USER` | Subscriptions one user can make with `/sub` or a topic link, over all chats and bot accounts (the admin has no limit). A user is identified by their key fingerprint; if the bot cannot read it, nothing is subscribed and it asks to write once more in a private chat. `0` no limit | `50` |
 | `HISTORY_MAX_TOTAL_ROWS` | Stored notifications of all topics together; the oldest go first, those of topics without subscribers before the others; `0` no limit | `20000` |
 | `URGENT_PER_IP_PER_MIN` | Anonymous priority 4-5 posts per client IP per minute that keep urgent send priority | `10` |
 | `MAX_MESSAGE_BYTES` | Notification text, cut to this size (ntfy uses 4,096); title, tags and click are cut to 250, 250 and 2,048 bytes; a text body above 64 KB gets 413 | `4096` |

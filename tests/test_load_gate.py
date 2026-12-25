@@ -45,7 +45,7 @@ class TestPublishLoad(unittest.TestCase):
         with loadgate.Dataset(bot, database, big=300, subscriptions=1000) as data:
             _, cold = self.run_async(data.post_measured())
             self.assertEqual(cold["rpc"].get("get_basic_chat_info"), 300)  # 1 account: 1 each, once
-            self.assertEqual(cold["rpc"].get("get_all_account_ids"), 1)    # once per publication, not per chat
+            self.assertEqual(cold["rpc"].get("get_all_account_ids", 0), 0)  # each subscription knows its account
 
     def test_two_accounts_cold_cost_is_bounded_and_warm_is_free(self):
         with loadgate.Dataset(bot, database, big=100, subscriptions=1000, accounts=(2, 1)) as data:
@@ -54,7 +54,7 @@ class TestPublishLoad(unittest.TestCase):
                 _, warm = await data.post_measured()
                 return cold, warm
             cold, warm = self.run_async(scenario())
-            self.assertLessEqual(cold["rpc"]["get_basic_chat_info"], 100 * 2)
+            self.assertEqual(cold["rpc"]["get_basic_chat_info"], 100)  # the chat's own account only
             self.assertEqual(warm["rpc"].get("get_basic_chat_info", 0), 0)
 
     def test_fan_out_does_not_run_on_the_event_loop(self):
@@ -65,7 +65,7 @@ class TestPublishLoad(unittest.TestCase):
                 loop_thread.append(threading.get_ident())
                 return await data.post_measured()
             _, snap = self.run_async(scenario())
-            for call in ("get_basic_chat_info", "get_all_account_ids", "send_msg"):
+            for call in ("get_basic_chat_info", "send_msg"):
                 self.assertNotIn(loop_thread[0], snap["threads"][call], call)
 
     def test_event_loop_is_not_stalled_by_a_cold_fan_out(self):

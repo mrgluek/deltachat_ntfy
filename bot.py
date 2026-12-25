@@ -3163,9 +3163,10 @@ NO_FINGERPRINT_TEXT = "❌ Cannot read your key fingerprint, write to me once mo
 
 
 def channel_owner(bot, accid, contact_id) -> str | None:
-    """Owner key of a channel: the sender's key fingerprint (uppercase hex, no colons or spaces),
-    the same person on every bot account. None if there is no single readable key; callers
-    refuse then and never fall back to the contact id or address. One RPC per command."""
+    """The key that owns a channel or counts a user's subscriptions: the sender's key fingerprint
+    (uppercase hex, no colons or spaces), the same person on every bot account. None if there is no
+    single readable key; callers refuse then and never fall back to the contact id or address.
+    One RPC per command."""
     fp = _get_contact_fingerprint(bot, accid, contact_id)
     if not isinstance(fp, str):
         return None
@@ -3406,8 +3407,15 @@ def rmaccount_command(bot, accid, event):
 
 def _subscribe_chat(bot, accid, msg, topic):
     """Subscribes the message's chat within the caps (the administrator has none). True: added,
-    False: it was already subscribed, None: refused and the sender was told why."""
-    added_by = f"{accid}:{msg.from_id}"
+    False: it was already subscribed, None: refused and the sender was told why.
+
+    The per-user cap counts by the sender's key fingerprint. Without a readable key it cannot be
+    applied, so nothing is subscribed (as with /newchannel); with the cap off (0) the subscription
+    is stored without an owner. One RPC per command."""
+    added_by = channel_owner(bot, accid, msg.from_id)
+    if not added_by and SUBSCRIPTIONS_MAX_PER_USER:
+        _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=NO_FINGERPRINT_TEXT))
+        return None
     try:
         try:
             return database.subscribe(msg.chat_id, topic, accid, added_by,

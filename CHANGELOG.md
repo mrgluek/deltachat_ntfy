@@ -17,7 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Reserved topics (`RESERVED_TOPICS`, `RESERVED_TOKEN`).
 - A subscription belongs to the chat of one account: `/sub`, `/unsub`, `/list`, `/last` and delivery use account and chat together. `/rmaccount` also forgets that account's subscriptions and channels.
-- New subscription caps: 300 chats per topic (`SUBSCRIBERS_MAX_PER_TOPIC`), 50 subscriptions made by one user (`SUBSCRIPTIONS_MAX_PER_USER`). Existing subscriptions stay and are not counted per user.
+- New subscription caps: 300 chats per topic (`SUBSCRIBERS_MAX_PER_TOPIC`), 50 subscriptions made by one user (`SUBSCRIPTIONS_MAX_PER_USER`). Existing subscriptions stay and are not counted per user. The user is identified by their key fingerprint; if it cannot be read, `/sub` and topic links subscribe nothing and say why.
 - A publication to a topic with more chats than `OUTBOX_MAX_QUEUED` is accepted when nothing is waiting. Priority 4-5 notifications are limited by the urgent class cap, not by the total backlog. A publisher with nothing waiting can add a few notifications to a full backlog.
 - At most 20,000 notifications are kept over all topics (`HISTORY_MAX_TOTAL_ROWS`).
 - A quote reply is published only when the quoted message, if still stored, was sent by the bot.
@@ -30,12 +30,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Delta Chat core (`deltachat-rpc-server`) 2.73.0 (was 2.71.0). No code change for it.
 
 ### Load
-- `/sub`: two more counting queries on the same database connection.
+- `/sub` and topic links: two more counting queries on the same database connection and one `get_contact_encryption_info` RPC per command.
 - History: every 100th stored notification counts the table and, above the cap, deletes the excess. No new timer.
 - Quote reply to a notification: one more `get_message` RPC.
 - First start only: with one account, no RPC and two transactions; with several, one chat lookup per chat subscribed before this version.
 - A first delivery to a chat now costs one chat lookup on its own account and no account-list call.
-- Measured with `tests/bench_publish.py` (1,000 generated subscriptions, fake RPC, Python 3.12), 1.8.1 and 1.9.0 alike: a POST to a topic with 300 chats costs 2 database connections the first time and 1 after that, and 300 sends; CPU 5-6 ms per POST in both.
+- Measured with `tests/bench_publish.py` (1,000 generated subscriptions with their account stored, fake RPC, Python 3.12, three runs). A POST to a topic with 300 chats, in 1.8.1 and in 1.9.0: 2 database connections the first time and 1 after that, 300 chat lookups the first time, 300 sends, CPU 4.9-6.8 ms per POST in both. Account-list calls on the first POST: 1 in 1.8.1, none in 1.9.0. A history trim at 20,000 rows adds about 1 ms of CPU to every 100th stored notification.
 
 ## [1.8.1] - 2026-12-19
 

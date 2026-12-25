@@ -24,6 +24,27 @@ from outbox import Outbox, PRIO_NORMAL, PRIO_LOW
 
 ROOT = Path(__file__).resolve().parents[1]
 ADMIN_CONTACT = 77
+SELF_FP = "F" * 40
+
+
+def fingerprint(contact_id):
+    return f"{contact_id:040X}"
+
+
+def encryption_info(key):
+    return f"Messages are end-to-end encrypted.\nFingerprints:\n\nMe:\n{SELF_FP}\n\nContact:\n{key}"
+
+
+def traced_connect(statements, connects):
+    """database._connect that records every SQL statement and counts connections."""
+    real = database._connect
+
+    def connect(*a, **k):
+        connects.append(1)
+        conn = real(*a, **k)
+        conn.set_trace_callback(lambda sql: statements.append(" ".join(sql.split())))
+        return conn
+    return connect
 
 
 def run(coro):
@@ -63,6 +84,9 @@ class DbCase(unittest.TestCase):
         self.rpc = MagicMock()
         self.rpc.get_all_account_ids.return_value = [1, 2]
         self.rpc.get_basic_chat_info.return_value = {"chatType": "Single"}
+        self.rpc.get_chat_securejoin_qr_code.return_value = f"https://i.delta.chat/#{SELF_FP}&v=3"
+        # one key per contact id, unless a test says otherwise
+        self.rpc.get_contact_encryption_info.side_effect = lambda acc, contact: encryption_info(fingerprint(contact))
         self.sent = []
         self.rpc.send_msg.side_effect = lambda acc, chat, data: self.sent.append((acc, chat, data.text)) or 1
         self.bot = MagicMock(rpc=self.rpc)
@@ -118,6 +142,125 @@ class TestSubscriptionCaps(DbCase):
         logged = str(self.bot.logger.info.call_args_list)
         self.assertIn(bot.topic_tag("secret-one"), logged)
         self.assertNotIn("secret-one", logged)
+
+
+class TestSubscriptionOwner(DbCase):
+    def stored_owners(self):
+        conn = sqlite3.connect(database.DB_PATH)
+        try:
+            return [row[0] for row in conn.execute("SELECT added_by FROM subscriptions ORDER BY dc_chat_id")]
+        finally:
+            conn.close()
+
+    def test_the_owner_is_the_key_fingerprint(self):
+        self.command(bot.sub_command, "news", sender=5)
+        self.assertEqual(self.stored_owners(), [fingerprint(5)])
+
+    def test_one_key_is_one_user_on_every_account_and_contact(self):
+        self.rpc.get_contact_encryption_info.side_effect = lambda acc, contact: encryption_info("AB" * 20)
+        with patch.object(bot, "SUBSCRIPTIONS_MAX_PER_USER", 2):
+            for chat, sender, accid in ((10, 5, 1), (11, 6, 2), (12, 7, 1)):
+                self.command(bot.sub_command, "news", chat=chat, sender=sender, accid=accid)
+        self.assertEqual(len(database.get_subscribers("news")), 2)
+
+    def test_without_a_readable_key_nothing_is_subscribed_and_the_sender_is_told(self):
+        self.rpc.get_contact_encryption_info.side_effect = lambda acc, contact: "No encryption."
+        self.command(bot.sub_command, "news")
+        self.command(bot.on_new_message, text="https://ntfy.gluek.info/news")
+        self.assertEqual(database.get_subscribers("news"), [])
+        self.assertEqual(self.replies().count(bot.NO_FINGERPRINT_TEXT), 2)
+
+    def test_without_a_per_user_cap_no_key_is_needed(self):
+        self.rpc.get_contact_encryption_info.side_effect = lambda acc, contact: "No encryption."
+        with patch.object(bot, "SUBSCRIPTIONS_MAX_PER_USER", 0):
+            self.command(bot.sub_command, "news")
+        self.assertEqual(self.stored_owners(), [None])
+
+
+class TestDefaultLimits(DbCase):
+    """The limits as shipped: nothing here patches them."""
+
+    def test_the_default_values(self):
+        env = {k: v for k, v in os.environ.items() if k not in
+               ("SUBSCRIBERS_MAX_PER_TOPIC", "SUBSCRIPTIONS_MAX_PER_USER", "HISTORY_MAX_TOTAL_ROWS")}
+        with tempfile.TemporaryDirectory() as directory:
+            env["DB_PATH"] = os.path.join(directory, "d.db")
+            out = subprocess.run(
+                [sys.executable, "-c", "import bot, database; print(bot.SUBSCRIBERS_MAX_PER_TOPIC, "
+                 "bot.SUBSCRIPTIONS_MAX_PER_USER, database.HISTORY_MAX_TOTAL_ROWS, database.HISTORY_TRIM_EVERY)"],
+                cwd=ROOT, env=env, check=True, capture_output=True, text=True).stdout.split()
+        self.assertEqual(out, ["300", "50", "20000", "100"])
+
+    def test_the_51st_subscription_of_a_user_is_refused(self):
+        for chat in range(100, 150):
+            database.subscribe(chat, f"t{chat}", 1, fingerprint(5))
+        self.command(bot.sub_command, "one-more", chat=200, sender=5)
+        self.assertEqual(database.get_subscribers("one-more"), [])
+        self.assertIn("limit of 50 subscriptions", self.replies())
+
+    def test_the_301st_chat_of_a_topic_is_refused(self):
+        for chat in range(100, 400):
+            database.subscribe(chat, "news", 1)
+        self.command(bot.sub_command, "news", chat=500)
+        self.assertEqual(len(database.get_subscribers("news")), 300)
+
+    def test_history_is_cut_to_20000_rows(self):
+        conn = sqlite3.connect(database.DB_PATH)
+        conn.executemany("INSERT INTO notifications (topic, message) VALUES (?, 'm')",
+                         [(f"t{i % 100}",) for i in range(20150)])
+        conn.commit()
+        conn.close()
+        with patch.object(database, "_inserts_since_trim", database.HISTORY_TRIM_EVERY):
+            database.add_notification("t0", "", "m", 3)
+        conn = sqlite3.connect(database.DB_PATH)
+        try:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM notifications").fetchone()[0], 20000)
+        finally:
+            conn.close()
+
+
+class TestQueryBounds(DbCase):
+    """Database work of the history trim and of /sub with more than 1,000 rows stored."""
+
+    def test_the_history_is_counted_once_per_hundred_notifications(self):
+        conn = sqlite3.connect(database.DB_PATH)
+        conn.executemany("INSERT INTO notifications (topic, message) VALUES (?, 'm')",
+                         [(f"t{i % 150}",) for i in range(1500)])
+        conn.commit()
+        conn.close()
+        statements, connects = [], []
+        with patch.object(database, "HISTORY_MAX_TOTAL_ROWS", 1000), patch.object(database, "_inserts_since_trim", 0), \
+                patch.object(database, "_connect", traced_connect(statements, connects)):
+            for i in range(200):
+                database.add_notification(f"t{i % 150}", "", "m", 3)
+        work = [s for s in statements if not s.startswith(("BEGIN", "COMMIT"))]
+        self.assertEqual(len(connects), 200)
+        self.assertEqual(sum(s.startswith("SELECT COUNT(*) FROM notifications") for s in work), 2)
+        # an insert and the two older clean-ups each time, a count and at most two deletes per trim
+        self.assertLessEqual(len(work), 200 * 3 + 2 * 3)
+
+    def test_sub_costs_one_connection_four_indexed_queries_and_one_key_lookup(self):
+        conn = sqlite3.connect(database.DB_PATH)
+        conn.executemany("INSERT INTO subscriptions (dc_chat_id, topic, acc_id, added_by) VALUES (?, ?, 1, ?)",
+                         [(1000 + i, f"t{i // 10}", fingerprint(1000 + i // 10)) for i in range(1500)])
+        conn.commit()
+        conn.close()
+        statements, connects = [], []
+        with patch.object(database, "_connect", traced_connect(statements, connects)):
+            self.command(bot.sub_command, "t3", chat=10, sender=5)
+        work = [s for s in statements if not s.startswith(("BEGIN", "COMMIT"))]
+        self.assertEqual(database.get_subscriptions(10, 1), ["t3"])
+        self.assertEqual(len(connects), 1)
+        self.assertEqual(len(work), 4, work)
+        self.assertEqual(self.rpc.get_contact_encryption_info.call_count, 1)
+        conn = sqlite3.connect(database.DB_PATH)
+        try:
+            for sql in work:
+                if sql.startswith("SELECT"):
+                    plan = " | ".join(row[-1] for row in conn.execute("EXPLAIN QUERY PLAN " + sql))
+                    self.assertNotIn("SCAN subscriptions", plan, sql)
+        finally:
+            conn.close()
 
 
 class TestBacklog(unittest.TestCase):

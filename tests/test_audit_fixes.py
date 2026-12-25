@@ -737,7 +737,7 @@ class TestCommandLimits(unittest.TestCase):
         event = MagicMock(msg=msg)
         b = MagicMock()
         with patch("bot.database.get_config", return_value=None), patch("bot.database.subscribe", return_value=True) as subscribe, \
-                patch("bot.react_or_reply"):
+                patch("bot.react_or_reply"), patch("bot.channel_owner", return_value="AB" * 20):
             for _ in range(60):
                 bot.on_new_message(b, 1, event)
         self.assertEqual(subscribe.call_count, bot.CHAT_ACTION_RATE_MAX)
