@@ -19,7 +19,7 @@ Start the bot. Add it to Delta Chat. Message the bot:
 - `/newchannel "Channel name" [topic]` to create a Delta Chat channel that receives a topic (private chat only)
 - `/ntfychannels` to list your channels with their topics and join links (private chat only)
 - `/ntfychanneldel <topic>` to delete a channel (its creator or the admin)
-- `/stats` to see the number of notifications received in the last 24 hours
+- `/stats` to see the number of notifications received in the last 24 hours (the admin also sees the send queue, and in a private chat the UnifiedPush counts)
 - `/transports` to show mail relays: relay used for sending, send queue, incoming status and storage (admin only)
 - `/addtransport` to add a backup mail relay (admin only)
 - `/rmtransport <addr>` to remove a mail relay (admin only)
@@ -48,7 +48,40 @@ curl -s "https://ntfy.gluek.info/mytopic/json?since=all&poll=1"
 
 # Fetch messages from the last 10 minutes (also supports s, h or unix timestamps)
 curl -s "https://ntfy.gluek.info/mytopic/json?since=10m"
+
+# Several topics on one connection (up to 150); every message names its topic
+curl -s "https://ntfy.gluek.info/mytopic,other/json"
+
+# Continue after the last message seen: its "id" goes into since
+curl -s "https://ntfy.gluek.info/mytopic,other/json?since=m1042t1766620800"
 ```
+
+- A message has the same `id` in the live stream, in the history and in the reply to the POST: `m<number>t<unix time>`. Treat it as text. Plain numbers and `ntfy-<milliseconds>` (the ids before 1.9.1) still work in `since`.
+- `since=none` sends no history, `since=all` all that is stored. Without `since` a stream sends no history and `poll=1` sends all.
+- After a reconnect with the last `id`, everything newer on any of the topics is sent, each message once. One response has at most 1,000 messages and 4 MB, the newest ones.
+- An idle stream gets a `keepalive` line every 45 seconds.
+
+The ntfy Android app can use the bot as its server for ordinary topics. Priority, title and text come through; tags and the click link are in the live stream only, not in the history.
+
+### UnifiedPush
+
+With `UNIFIEDPUSH_ENABLED=1` the bot is a push server for [UnifiedPush](https://unifiedpush.org) through the ntfy Android app, so apps on the phone get their push messages without Google services. It is off by default.
+
+On the phone:
+
+1. Install the ntfy app. In its settings set the default server to the address of the bot. Leave the connection protocol on "JSON stream over HTTP" and dismiss the suggestion to switch to WebSocket: the bot does not support that yet.
+2. In the app that should receive pushes choose ntfy as the UnifiedPush distributor (or register again if it already used ntfy with another server).
+
+How it works:
+
+- The ntfy app makes up a topic for each app: `up` and 12 letters or digits. The bot accepts pushes (`POST` or `PUT /<topic>`, up to 4,096 bytes, any content type) only for topics that a phone has already subscribed to. The body reaches the app unchanged; nothing is sent to Delta Chat.
+- Pushes need no `AUTH_TOKEN`, because app servers cannot send one. Anyone who knows the address of a push topic can push to it. To let only your own phones use the bot, set `UP_TOKEN` and enter it in the ntfy app as the password of a user for this server (any user name).
+- Pushes are kept for up to 24 hours, at most 100 per topic and 5,000 in total, for phones that are offline. They are stored in the bot's database as they arrive: Web Push messages are encrypted for the app, other kinds may not be.
+- Answers to app servers: `200` accepted, `507` no phone has subscribed to this topic (yet), `410` no phone has asked for it for 30 days (the app server should drop the subscription), `429` over a limit, `413` too large.
+- `up` topics of this exact form cannot be used in chats (`/sub`, `/send`, `/newchannel`) and have no web page. One that a chat or channel used before UnifiedPush was switched on stays an ordinary topic. Names such as `uptime` or `updates` are not affected, but an ordinary topic of exactly this form (`updatesforbots`) that only HTTP clients use becomes a push topic.
+- Not supported: WebSocket, a Matrix push gateway (Matrix apps use the public one), iOS.
+
+While the bot restarts, phones reconnect by themselves. A push that arrives in those seconds gets an error from the reverse proxy and is delivered only if its sender tries again.
 
 ### Sending notifications
 
@@ -172,8 +205,20 @@ Docker Compose passes every setting in this README to the container (`docker-com
 | `RATE_LIMIT_MAX` | HTTP publications per client IP per minute | `30` |
 | `TOPIC_RATE_MAX` | Publications per topic per minute, shared by HTTP, `/send` and quote replies | `60` |
 | `CHANNELS_MAX_PER_USER` | Channels one user can create with `/newchannel` (the admin has no limit); also at most 3 `/newchannel` per user per minute | `10` |
-| `MAX_STREAMS_PER_IP` | Open JSON streams per client IP | `10` |
+| `MAX_STREAMS_PER_IP` | Open JSON streams per client IP. Phones on one mobile network can share an address: raise it if many use the bot | `10` |
 | `MAX_STREAMS_TOTAL` | Open JSON streams across all clients | `500` |
+| `STREAM_KEEPALIVE_SECONDS` | Seconds between `keepalive` lines on an idle stream (at least 5; the ntfy app gives up after 77) | `45` |
+| `SUBSCRIBE_TOPICS_MAX` | Topics in one subscription request (more: 400) | `150` |
+| `UNIFIEDPUSH_ENABLED` | `1` turns UnifiedPush on (see above); the `UP_...` settings below have no effect without it | *(empty: off)* |
+| `UP_TOKEN` | When set, subscribing to push topics needs it: `Authorization: Bearer`, `X-Auth-Token`, `?auth=` or the password of Basic auth. Pushing never does | *(empty: open to everyone)* |
+| `UP_RATE_PER_IP` | Pushes per sending address per minute, separate from `RATE_LIMIT_MAX` | `300` |
+| `UP_TOPIC_RATE_MAX` | Pushes per topic per minute | `60` |
+| `UP_RATE_TOTAL` | Pushes to registered topics per minute, all senders together | `1200` |
+| `UP_TOPICS_MAX` | Registered push topics. When it is full, topics that no phone has asked for in a day make room; if there are none, new ones get 429 | `2000` |
+| `UP_NEW_TOPICS_PER_IP_DAY` | New push topics per client address per day (more: 429) | `200` |
+| `UP_TOPIC_TTL_DAYS` | A push topic expires when no phone has asked for it this long: pushes get 410, after twice the time 507 | `30` |
+| `UP_HISTORY_PER_TOPIC` | Stored pushes per topic (none is kept longer than 24 hours) | `100` |
+| `UP_HISTORY_MAX_ROWS` | Stored pushes in total; the topics with the most lose their oldest first | `5000` |
 | `OUTBOX_MAX_QUEUED` | Waiting notification jobs; HTTP fan-out exceeding this backlog returns 503 | `300` |
 | `OUTBOX_MAX_PER_SOURCE` | Waiting jobs of one publisher (client IP); a POST that would exceed it returns 503 | `100` |
 | `OUTBOX_MAX_PER_TOPIC` | Waiting jobs of one topic | `150` |
@@ -182,7 +227,7 @@ Docker Compose passes every setting in this README to the container (`docker-com
 | `PROXY_SECRET` | When set, forwarded client addresses are read only from requests with this value in `X-Proxy-Secret` | *(empty: off)* |
 | `SUBSCRIBERS_MAX_PER_TOPIC` | Chats subscribed to one topic (the admin may exceed it); `0` no limit | `300` |
 | `SUBSCRIPTIONS_MAX_PER_USER` | Subscriptions one user can make with `/sub` or a topic link, over all chats and bot accounts (the admin has no limit). A user is identified by their key fingerprint; if the bot cannot read it, nothing is subscribed and it asks to write once more in a private chat. `0` no limit | `50` |
-| `HISTORY_MAX_TOTAL_ROWS` | Stored notifications of all topics together; the oldest go first, those of topics without subscribers before the others; `0` no limit | `20000` |
+| `HISTORY_MAX_TOTAL_ROWS` | Stored notifications of all topics together (UnifiedPush messages are counted separately); the oldest go first, those of topics without subscribers before the others; `0` no limit | `20000` |
 | `URGENT_PER_IP_PER_MIN` | Anonymous priority 4-5 posts per client IP per minute that keep urgent send priority | `10` |
 | `MAX_MESSAGE_BYTES` | Notification text, cut to this size (ntfy uses 4,096); title, tags and click are cut to 250, 250 and 2,048 bytes; a text body above 64 KB gets 413 | `4096` |
 | `MAX_UPLOAD_BYTES` | One uploaded file (`Filename` header); more gets 413 | `5242880` |
@@ -199,7 +244,7 @@ Docker Compose passes every setting in this README to the container (`docker-com
 | `NEWCHANNEL_RATE_GLOBAL` | New channels per minute, all users together | `10` |
 | `COMMAND_RATE_MAX` | Commands per Delta Chat user per minute; above it the bot stays silent. Replies that publish or subscribe (quote replies, topic links) have their own limit of 20 a minute | `10` |
 
-IPv6 clients share a /64 bucket. Rate-limit memory is capped at 50,000 keys. Web views allow 120 requests/minute and JSON endpoints allow 60 connection attempts/minute per IP; `poll=1` uses no open-stream slot. Each stream buffers at most 100 events; a full queue sends a close event, and a write taking over 10 seconds ends the stream.
+IPv6 clients share a /64 bucket. Rate-limit memory is capped at 50,000 keys. Web views allow 120 requests/minute and JSON endpoints allow 60 connection attempts/minute per IP; `poll=1` uses no open-stream slot. Each stream buffers at most 100 events and 512 KB; a full queue sends a close event, and a write taking over 10 seconds ends the stream. History waiting to be sent is limited to 16 MB per IP and 128 MB in total (more: 503 with `Retry-After: 30`) and has 2 minutes to be read.
 
 Outbox jobs also have class caps: 100 urgent, 100 replies, 250 normal and 100 low; one chat can have 10 replies waiting. A publisher with nothing waiting can still add up to 5 normal or low jobs when the backlog or that class is full (at most 100 jobs above the caps). Anonymous priority 4–5 notifications above five per topic per minute are delivered at normal queue priority while retaining their displayed priority; a valid `AUTH_TOKEN` exempts publishers from demotion. Temporary attachments share a 200 MB disk budget and are removed after their last send, including failed sends. Overloaded publications return 503 with `Retry-After: 60`; open-stream limits return 429 with `Retry-After: 30`.
 
@@ -247,6 +292,8 @@ To use it:
 1. Edit `Caddyfile` with your domain name.
 2. Uncomment the `caddy` service in `docker-compose.yml`.
 3. Run `docker compose up -d`.
+
+With nginx, keep `proxy_read_timeout` above `STREAM_KEEPALIVE_SECONDS` (the default of 60 seconds is enough) for `/<topic>/json`. The bot asks nginx not to buffer these responses (`X-Accel-Buffering: no`).
 
 ## Running Tests
 

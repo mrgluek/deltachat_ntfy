@@ -26,6 +26,9 @@ def _env_int(name, default):
 # topics nobody is subscribed to before the others. Checked once per HISTORY_TRIM_EVERY inserts.
 HISTORY_MAX_TOTAL_ROWS = _env_int("HISTORY_MAX_TOTAL_ROWS", 20000)
 HISTORY_TRIM_EVERY = 100
+# Stored UnifiedPush messages of all topics together. They have their own cap, so neither they nor
+# ordinary notifications can push the other kind out of the history.
+UP_HISTORY_MAX_ROWS = max(1, _env_int("UP_HISTORY_MAX_ROWS", 5000))
 _inserts_since_trim = HISTORY_TRIM_EVERY  # the first insert after a start checks
 
 # Subscribers per topic, kept in memory: a publication reads them once per POST, and they change only
@@ -91,6 +94,15 @@ def _migrate_subscriptions(conn):
         raise
 
 
+def _migrate_notifications(conn):
+    """Adds the UnifiedPush columns to an older table. 1.9.0 names its columns, so it still works with them."""
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(notifications)")}
+    if "up" not in columns:
+        conn.execute("ALTER TABLE notifications ADD COLUMN up INTEGER NOT NULL DEFAULT 0")
+    if "encoding" not in columns:
+        conn.execute("ALTER TABLE notifications ADD COLUMN encoding TEXT")
+
+
 def init_db():
     with _lock:
         conn = _connect()
@@ -124,10 +136,22 @@ def init_db():
                 )
             ''')
             
+            _migrate_notifications(conn)
+
             # Add indexes to prevent full table scans during cleanup
             cursor.execute('CREATE INDEX IF NOT EXISTS idx_notifications_topic ON notifications(topic)')
             cursor.execute('CREATE INDEX IF NOT EXISTS idx_notifications_created_at ON notifications(created_at)')
-            
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_notifications_up ON notifications(created_at) WHERE up = 1')
+
+            # UnifiedPush topics a phone has subscribed to, and when one was last seen
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS up_topics (
+                    topic TEXT PRIMARY KEY,
+                    created_at INTEGER,
+                    last_seen INTEGER
+                )
+            ''')
+
             # Transport statistics: track messages sent/received per relay address
             cursor.execute('''
                 CREATE TABLE IF NOT EXISTS transport_stats (
@@ -443,57 +467,102 @@ def drop_gone_channels(chats: list[tuple[int, int]]) -> int:
 
 def _trim_history(cursor):
     """Keeps at most HISTORY_MAX_TOTAL_ROWS notifications: drops the oldest of topics without
-    subscribers first, then the oldest of all."""
+    subscribers first, then the oldest of all. UnifiedPush messages have their own cap."""
+    pushes = cursor.execute("SELECT COUNT(created_at) FROM notifications WHERE up = 1").fetchone()[0]
+    if pushes > UP_HISTORY_MAX_ROWS:
+        # From the topics that hold the most: one busy topic does not cost the others their few
+        cursor.execute("DELETE FROM notifications WHERE id IN (SELECT id FROM (SELECT id, ROW_NUMBER() OVER "
+                       "(PARTITION BY topic ORDER BY id DESC) AS depth FROM notifications WHERE up = 1) "
+                       "ORDER BY depth DESC, id LIMIT ?)", (pushes - UP_HISTORY_MAX_ROWS,))
+        pushes = UP_HISTORY_MAX_ROWS
     if HISTORY_MAX_TOTAL_ROWS <= 0:
         return
-    excess = cursor.execute("SELECT COUNT(*) FROM notifications").fetchone()[0] - HISTORY_MAX_TOTAL_ROWS
+    excess = cursor.execute("SELECT COUNT(*) FROM notifications").fetchone()[0] - pushes - HISTORY_MAX_TOTAL_ROWS
     if excess <= 0:
         return
-    cursor.execute("DELETE FROM notifications WHERE id IN (SELECT id FROM notifications WHERE topic NOT IN "
+    cursor.execute("DELETE FROM notifications WHERE id IN (SELECT id FROM notifications WHERE up = 0 AND topic NOT IN "
                    "(SELECT topic FROM subscriptions) ORDER BY id LIMIT ?)", (excess,))
     excess -= cursor.rowcount
     if excess > 0:
-        cursor.execute("DELETE FROM notifications WHERE id IN (SELECT id FROM notifications ORDER BY id LIMIT ?)",
-                       (excess,))
+        cursor.execute("DELETE FROM notifications WHERE id IN "
+                       "(SELECT id FROM notifications WHERE up = 0 ORDER BY id LIMIT ?)", (excess,))
 
-def add_notification(topic: str, title: str, message: str, priority: int):
-    """Save a notification to the history."""
+def add_notification(topic: str, title: str, message: str, priority: int, *,
+                     up: bool = False, encoding: str | None = None, keep: int = 1000) -> tuple[int, int]:
+    """Save a notification to the history, the newest `keep` of its topic. Returns (row id, unix time),
+    from which message_id() makes the id that clients see."""
     global _inserts_since_trim
     with _lock:
         conn = _connect()
         try:
             cursor = conn.cursor()
+            created_at = int(time.time())  # inside the lock: row ids and times grow together
             cursor.execute(
-                "INSERT INTO notifications (topic, title, message, priority) VALUES (?, ?, ?, ?)",
-                (topic, title, message, priority)
+                "INSERT INTO notifications (topic, title, message, priority, created_at, up, encoding) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (topic, title, message, priority, created_at, int(up), encoding)
             )
+            rowid = cursor.lastrowid
             # Keep only notifications from the last 24 hours (86400 seconds)
             cursor.execute('''
                 DELETE FROM notifications 
                 WHERE created_at < CAST(strftime('%s','now') AS INTEGER) - 86400
             ''')
-            # Also keep only the last 1000 notifications per topic to prevent spam growth
+            # Also keep only the last notifications per topic to prevent spam growth
             cursor.execute('''
                 DELETE FROM notifications 
                 WHERE topic = ? AND id NOT IN (
-                    SELECT id FROM notifications WHERE topic = ? ORDER BY id DESC LIMIT 1000
+                    SELECT id FROM notifications WHERE topic = ? ORDER BY id DESC LIMIT ?
                 )
-            ''', (topic, topic))
+            ''', (topic, topic, keep))
             _inserts_since_trim += 1
             if _inserts_since_trim >= HISTORY_TRIM_EVERY:
                 _trim_history(cursor)
                 _inserts_since_trim = 0
             conn.commit()
+            return rowid, created_at
         finally:
             conn.close()
 
-# "10m", "2h", "30s", a message id or a unix time; anything else is ignored
+def message_id(rowid: int, created_at: int) -> str:
+    """The id of a stored message for clients, the same live and from the history. The time is part of
+    it because the ntfy app drops any id it has seen before, and row numbers repeat after the database
+    is restored from a backup."""
+    return f"m{rowid}t{created_at}"
+
+
+_SINCE_MARKER_RE = re.compile(r"m([0-9]{1,18})t([0-9]{1,18})")
+_SINCE_OLD_LIVE_ID_RE = re.compile(r"ntfy-([0-9]{13})")  # ids of live messages before 1.9.1 (milliseconds)
+# "10m", "2h", "30s", a row number (message ids before 1.9.1) or a unix time
 _SINCE_RE = re.compile(r"([0-9]{1,12})([smh]?)")
 _SINCE_SECONDS = {"s": 1, "m": 60, "h": 3600}
 
 
+def parse_since(value: str | None, default: str = "all") -> tuple:
+    """What a `since` parameter asks for: ("none",), ("all",), ("after", row id, unix time) for a message
+    id, ("id", row id) or ("time", unix time). Empty means `default`; anything unknown means all."""
+    value = value or default
+    if value == "none":
+        return ("none",)
+    match = _SINCE_MARKER_RE.fullmatch(value)
+    if match:
+        return ("after", int(match.group(1)), int(match.group(2)))
+    match = _SINCE_OLD_LIVE_ID_RE.fullmatch(value)
+    if match:
+        return ("time", int(match.group(1)) // 1000)
+    match = _SINCE_RE.fullmatch(value)
+    if match:
+        number, unit = int(match.group(1)), match.group(2)
+        if unit:
+            return ("time", int(time.time()) - number * _SINCE_SECONDS[unit])
+        return ("id", number) if number < 1000000000 else ("time", number)
+    return ("all",)
+
+
+# UnifiedPush messages are never cut: a shortened encrypted body cannot be decrypted
 _SHOWN_COLUMNS = (f"id, topic, substr(title, 1, {SHOWN_TITLE_CHARS}) AS title, "
-                  f"substr(message, 1, {SHOWN_MESSAGE_CHARS}) AS message, priority, created_at")
+                  f"CASE WHEN up = 1 THEN message ELSE substr(message, 1, {SHOWN_MESSAGE_CHARS}) END AS message, "
+                  "priority, created_at, up, encoding")
 
 
 def get_recent_notifications(topics: list[str], limit: int = 5) -> list[dict]:
@@ -519,47 +588,90 @@ def get_recent_notifications(topics: list[str], limit: int = 5) -> list[dict]:
         finally:
             conn.close()
 
-def get_messages_since(topic: str, since: str, limit: int = HISTORY_MAX_ROWS) -> list[dict]:
-    """Get messages for a topic since a specific time or ID: the newest `limit` rows, oldest first."""
+def get_messages_since_multi(topics: list[str], since: tuple, limit: int = HISTORY_MAX_ROWS) -> list[dict]:
+    """Stored messages of all `topics` that `since` (see parse_since) asks for, oldest first: one
+    connection and one query however many topics. Above `limit` the oldest are left out, notifications
+    before UnifiedPush messages."""
+    if not topics or since[0] == "none":
+        return []
+    where = f"topic IN ({','.join(['?'] * len(topics))})"
+    params = list(topics)
+    if since[0] == "after":
+        # By time as well as by row id: after a restore from a backup row ids start lower again.
+        # "+topic" leaves the topic index alone: what is new since a marker is found by id and time.
+        where = f"+{where} AND (id > ? OR created_at > ?)"
+        params += since[1:]
+    elif since[0] == "id":
+        where += " AND id > ?"
+        params.append(since[1])
+    elif since[0] == "time":
+        where += " AND created_at >= ?"
+        params.append(since[1])
+    params.append(max(1, min(int(limit), HISTORY_MAX_ROWS)))
     with _lock:
         conn = _connect()
         try:
             conn.row_factory = sqlite3.Row
-            cursor = conn.cursor()
-            
-            query = f"SELECT {_SHOWN_COLUMNS} FROM notifications WHERE topic = ?"
-            params = [topic]
-            
-            match = _SINCE_RE.fullmatch(since or "")
-            if match:
-                value, unit = int(match.group(1)), match.group(2)
-                if unit:
-                    query += " AND created_at >= (CAST(strftime('%s','now') AS INTEGER) - ?)"
-                    params.append(value * _SINCE_SECONDS[unit])
-                elif value < 1000000000:
-                    query += " AND id > ?"
-                    params.append(value)
-                else:
-                    query += " AND created_at >= ?"
-                    params.append(value)
+            rows = conn.execute(f"SELECT {_SHOWN_COLUMNS} FROM notifications WHERE id IN (SELECT id FROM notifications "
+                                f"WHERE {where} ORDER BY up DESC, id DESC LIMIT ?) ORDER BY id", params).fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
 
-            limit = max(1, min(int(limit), HISTORY_MAX_ROWS))
-            # newest rows first so LIMIT keeps the most recent ones, then back to oldest first
-            query += " ORDER BY id DESC LIMIT ?"
-            params.append(limit)
-            cursor.execute(query, tuple(params))
-            rows = cursor.fetchall()
-            return [dict(r) for r in reversed(rows)]
+def get_messages_since(topic: str, since: str, limit: int = HISTORY_MAX_ROWS) -> list[dict]:
+    """Get messages for a topic since a specific time or ID: the newest `limit` rows, oldest first."""
+    return get_messages_since_multi([topic], parse_since(since), limit)
+
+def up_topics_load() -> dict[str, int]:
+    """The registered UnifiedPush topics and when each was last seen (once at start)."""
+    with _lock:
+        conn = _connect()
+        try:
+            return dict(conn.execute("SELECT topic, last_seen FROM up_topics").fetchall())
+        finally:
+            conn.close()
+
+def up_topics_save(seen: dict[str, int], forget=()):
+    """Stores when topics were last seen, adding new ones, and removes `forget`: one transaction."""
+    with _lock:
+        conn = _connect()
+        try:
+            conn.executemany("DELETE FROM up_topics WHERE topic = ?", [(topic,) for topic in forget])
+            conn.executemany("INSERT INTO up_topics (topic, created_at, last_seen) VALUES (?, ?, ?) "
+                             "ON CONFLICT(topic) DO UPDATE SET last_seen = excluded.last_seen",
+                             [(topic, now, now) for topic, now in seen.items()])
+            conn.commit()
+        finally:
+            conn.close()
+
+def up_shaped_subscribed_topics() -> list[str]:
+    """Topics that look like UnifiedPush ones but belong to a chat or channel (once at start)."""
+    shape = "length(topic) = 14 AND topic GLOB 'up*'"
+    with _lock:
+        conn = _connect()
+        try:
+            return [row[0] for row in conn.execute(f"SELECT topic FROM subscriptions WHERE {shape} "
+                                                   f"UNION SELECT topic FROM channels WHERE {shape}")]
+        finally:
+            conn.close()
+
+def get_pushes_last_24h() -> int:
+    """UnifiedPush messages of the last 24 hours that are still stored."""
+    with _lock:
+        conn = _connect()
+        try:
+            return conn.execute("SELECT COUNT(created_at) FROM notifications WHERE up = 1 AND created_at >= ?",
+                                (int(time.time()) - 86400,)).fetchone()[0]
         finally:
             conn.close()
 
 def get_notifications_last_24h() -> int:
-    """Get the number of notifications received in the last 24 hours."""
+    """Get the number of notifications received in the last 24 hours (without UnifiedPush messages)."""
     with _lock:
         conn = _connect()
         try:
             cursor = conn.cursor()
-            cursor.execute("SELECT COUNT(*) FROM notifications WHERE created_at >= (CAST(strftime('%s','now') AS INTEGER) - 86400)")
+            cursor.execute("SELECT COUNT(*) FROM notifications WHERE created_at >= (CAST(strftime('%s','now') AS INTEGER) - 86400) AND up = 0")
             count = cursor.fetchone()[0]
             return count
         finally:

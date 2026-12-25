@@ -82,7 +82,7 @@ class TestWebSecurity(unittest.TestCase):
         self.patches = [patch("bot.is_rate_limited", return_value=False),
                         patch("bot.check_rate_limit", return_value=True),
                         patch("bot.AUTH_TOKEN", None),
-                        patch("bot.database.add_notification"),
+                        patch("bot.database.add_notification", return_value=(1, 1700000000)),
                         patch("bot.database.get_subscribers", return_value=[]),
                         patch("bot.push_to_listeners")]
         for p in self.patches:

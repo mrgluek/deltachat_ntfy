@@ -52,7 +52,7 @@ class TestSizeLimits(unittest.TestCase):
         bot._rate_limits.clear()
         bot.forget_chat_route()
         self.stored = []
-        self.patches = [patch("bot.database.add_notification", side_effect=lambda *a: self.stored.append(a)),
+        self.patches = [patch("bot.database.add_notification", side_effect=lambda *a: self.stored.append(a) or (1, 1700000000)),
                         patch("bot.database.get_subscribers", return_value=[]),
                         patch("bot.AUTH_TOKEN", None), patch("bot.push_to_listeners")]
         for p in self.patches:
@@ -430,7 +430,7 @@ class TestAttachDownload(unittest.TestCase):
         for subscribers, body, status in (([], b"hello", 200), ([1], b"   ", 400)):
             with self.subTest(subscribers=subscribers), patch("bot.fetch_attachment", fetch), \
                     patch("bot.database.get_subscribers", return_value=subscribers), \
-                    patch("bot.database.add_notification"), patch("bot.push_to_listeners"), \
+                    patch("bot.database.add_notification", return_value=(1, 1700000000)), patch("bot.push_to_listeners"), \
                     patch("bot.AUTH_TOKEN", None):
                 bot._rate_limits.clear()
                 req = MagicMock(remote="203.0.113.5")
@@ -451,8 +451,8 @@ class TestAttachDownload(unittest.TestCase):
 
     def test_blocked_attach_url_is_not_forwarded_to_stream_listeners(self):
         pushed = []
-        with patch("bot.database.get_subscribers", return_value=[]), patch("bot.database.add_notification"), \
-                patch("bot.push_to_listeners", side_effect=lambda t, p: pushed.append(p)), patch("bot.AUTH_TOKEN", None), \
+        with patch("bot.database.get_subscribers", return_value=[]), patch("bot.database.add_notification", return_value=(1, 1700000000)), \
+                patch("bot.push_to_listeners", side_effect=lambda t, p, rowid: pushed.append(p)), patch("bot.AUTH_TOKEN", None), \
                 patch("bot._allow_private_networks", return_value=False):
             bot._rate_limits.clear()
             req = MagicMock(remote="203.0.113.5")
@@ -638,7 +638,7 @@ class TestPublishAnswersHonestly(unittest.TestCase):
         self.rpc = loadgate.FakeRpc()
         self.patches = [patch.object(bot, "dc_outbox", self.ob), patch.object(bot, "dc_bot_instance", MagicMock(rpc=self.rpc)),
                         patch.object(bot, "dc_accid", 1), patch.object(bot, "AUTH_TOKEN", None),
-                        patch("bot.database.add_notification"), patch("bot.database.get_subscribers", return_value=[(1, 1), (1, 2), (1, 3), (1, 4), (1, 5)]),
+                        patch("bot.database.add_notification", return_value=(1, 1700000000)), patch("bot.database.get_subscribers", return_value=[(1, 1), (1, 2), (1, 3), (1, 4), (1, 5)]),
                         patch("bot.push_to_listeners")]
         for p in self.patches:
             p.start()

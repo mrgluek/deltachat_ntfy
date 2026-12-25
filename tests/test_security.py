@@ -269,7 +269,7 @@ class TestBodyDecoding(unittest.TestCase):
         req.query = {}
         req.path = "/alerts"
         fakes.set_body(req, raw)
-        with patch("bot.database.add_notification") as add, \
+        with patch("bot.database.add_notification", return_value=(1, 1700000000)) as add, \
              patch("bot.database.get_subscribers", return_value=[]):
             resp = asyncio.run(bot.handle_ntfy_post(req))
         return resp, add.call_args[0]

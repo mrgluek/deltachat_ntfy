@@ -5,8 +5,10 @@ minute allowed) and every delivery (one outbox job per subscriber chat, 50 a min
 today: 80 subscriptions, 3 per topic; designed for 1,000 subscriptions and a topic with 300 chats.
 
 These tests assert bounds on RPC calls, database connections, log lines and event-loop blocking per
-POST and per delivery, with a generated dataset of 1,000 subscriptions. They fail on 1.7.2."""
+POST and per delivery, with a generated dataset of 1,000 subscriptions. They fail on 1.7.2.
+TestStreamLoad bounds the /json streams and UnifiedPush in the same way."""
 import asyncio
+import json
 import logging
 import sys
 import os
@@ -115,6 +117,159 @@ class TestPublishLoad(unittest.TestCase):
                 await data.post()
             self.run_async(scenario())
             self.assertEqual(data.rpc.calls["send_msg"], 4)
+
+
+class TestStreamLoad(unittest.TestCase):
+    """Streams and UnifiedPush. Sizes: 500 streams (MAX_STREAMS_TOTAL), 150 topics in one
+    (SUBSCRIBE_TOPICS_MAX), 2,000 registered topics (UP_TOPICS_MAX), 20,000 stored notifications."""
+
+    def setUp(self):
+        self.up = [f"up{i:012}" for i in range(2000)]
+        for name, value in (("UNIFIEDPUSH_ENABLED", True), ("MAX_STREAMS_TOTAL", 10 ** 6),
+                            ("MAX_STREAMS_PER_IP", 10 ** 6), ("UP_NEW_TOPICS_PER_IP_DAY", 10 ** 6)):
+            p = patch.object(bot, name, value, create=True)
+            p.start()
+            self.addCleanup(p.stop)
+        self.forget()
+        self.addCleanup(self.forget)
+
+    def forget(self):
+        for state in ("listeners", "_stream_counts", "_up_topics", "_up_saved", "_up_new_by_ip"):
+            getattr(bot, state, {}).clear()
+        bot._stream_total = 0
+
+    def register(self, topics):
+        now = int(time.time())
+        database.up_topics_save({topic: now for topic in topics})
+        bot._up_topics.update(dict.fromkeys(topics, now))
+        bot._up_saved.update(dict.fromkeys(topics, now))
+
+    def test_a_push_is_one_transaction_and_one_json_line_for_500_streams(self):
+        with loadgate.Dataset(bot, database, big=300, subscriptions=1000) as data:
+            self.register(self.up)
+            for i in range(500):  # 20 topics each, all of them the first one
+                stream = bot.Stream("ip")
+                for topic in [self.up[0]] + self.up[1 + i:20 + i]:
+                    bot.listeners.setdefault(topic, []).append(stream)
+
+            async def scenario():
+                with patch.object(bot, "web_server_loop", asyncio.get_running_loop()), \
+                        patch.object(database, "get_subscribers") as subscribers, \
+                        patch.object(bot.json, "dumps", wraps=json.dumps) as dumps:
+                    response, snap = await data.post_measured(self.up[0], body=b"\xff" * 4096)
+                    return response, snap, subscribers.call_count, dumps.call_count
+            response, snap, subscribers, dumps = asyncio.run(scenario())
+            self.assertEqual(response.status, 200)
+            self.assertEqual((snap["connects"], snap["rpc"], subscribers), (1, {}, 0))
+            self.assertLessEqual(dumps, 2)  # the line for the streams and the reply
+            self.assertEqual(data.outbox.waiting_total(), 0)
+            self.assertEqual({s.q.qsize() for s in bot.listeners[self.up[0]]}, {1})
+            self.assertLess(snap["max_stall"], 0.2)
+
+    def test_refused_pushes_do_not_touch_the_database(self):
+        with loadgate.Dataset(bot, database, big=3, subscriptions=10) as data:
+            async def scenario():
+                return {(await data.post(topic)).status for topic in self.up[:200]}
+            self.assertEqual(asyncio.run(scenario()), {507})
+            self.assertEqual(data.connects, 0)
+
+    def test_150_topics_over_a_full_history_are_one_query(self):
+        with loadgate.Dataset(bot, database, big=3, subscriptions=10) as data:
+            topics = [f"t{i}" for i in range(400)]
+            data.fill_history(topics, 20000)
+            data.reset_counters()
+
+            async def scenario():
+                _, catch_up = await data.open_stream(topics[:150], since=f"m19000t{int(time.time()) - 240}", poll=True)
+                connects = data.connects
+                _, everything = await data.open_stream(topics[:150], since="all", poll=True)
+                return catch_up, connects, everything
+            catch_up, connects, everything = asyncio.run(scenario())
+            self.assertEqual(connects, 1)
+            self.assertEqual(len(catch_up), 1 + sum(1 for i in range(19000, 20000) if i % 400 < 150))
+            self.assertEqual(len(everything), 1 + database.HISTORY_MAX_ROWS)
+
+    def test_a_catch_up_does_not_scan_the_history(self):
+        with loadgate.Dataset(bot, database, big=3, subscriptions=10):
+            statements, real = [], database._connect
+
+            def tracing():
+                conn = real()
+                conn.set_trace_callback(statements.append)
+                return conn
+            with patch.object(database, "_connect", tracing):
+                database.get_messages_since_multi([f"t{i}" for i in range(150)], ("after", 19000, 1700000000))
+            conn = real()
+            try:
+                plan = " | ".join(row[-1] for sql in statements for row in conn.execute("EXPLAIN QUERY PLAN " + sql))
+            finally:
+                conn.close()
+            self.assertNotIn("SCAN", plan)
+            self.assertIn("rowid>?", plan)       # only rows after the marker are read,
+            self.assertNotIn("(topic=?", plan)   # not every row of 150 topics
+
+    def test_500_phones_reconnecting_cost_one_query_each(self):
+        with loadgate.Dataset(bot, database, big=3, subscriptions=10) as data:
+            self.register(self.up)
+            data.fill_history(self.up, 5000, up=True)
+            since = f"m5000t{int(time.time())}"
+
+            async def scenario():
+                data.reset_counters()
+                opened = [await data.open_stream(self.up[i:i + 20], since=since) for i in range(500)]
+                connects = data.connects
+                for task, _ in opened:
+                    task.cancel()
+                await asyncio.gather(*(task for task, _ in opened))
+                return connects
+            self.assertEqual(asyncio.run(scenario()), 500)
+            self.assertEqual((data.rpc.calls, bot.listeners), ({}, {}))
+
+    def test_registering_150_topics_is_one_transaction(self):
+        with loadgate.Dataset(bot, database, big=3, subscriptions=10) as data:
+            async def scenario():
+                await data.open_stream(self.up[:150], since="none", poll=True)
+                first = data.connects
+                await data.open_stream(self.up[:150], since="none", poll=True)
+                return first, data.connects
+            self.assertEqual(asyncio.run(scenario()), (1, 1))  # known topics: nothing to write
+            self.assertEqual(len(database.up_topics_load()), 150)
+
+    def test_the_hourly_pass_is_one_transaction_for_2000_topics(self):
+        with loadgate.Dataset(bot, database, big=3, subscriptions=10) as data:
+            self.register(self.up)
+            for topic in self.up:
+                bot._up_saved[topic] -= 7 * 3600
+                bot.listeners[topic] = [None]
+            data.reset_counters()
+            bot.up_housekeeping()
+            self.assertEqual(data.connects, 1)
+            bot.up_housekeeping()
+            self.assertEqual(data.connects, 1)
+
+    def test_idle_streams_do_not_touch_the_database(self):
+        with loadgate.Dataset(bot, database, big=3, subscriptions=10) as data:
+            async def scenario():
+                with patch.object(bot, "STREAM_KEEPALIVE_SECONDS", 0.05):
+                    opened = [await data.open_stream([f"t{i}"], since="none") for i in range(100)]
+                    data.reset_counters()
+                    while min(len(written) for _, written in opened) < 11:  # "open" and 10 keepalives
+                        await asyncio.sleep(0.02)
+                    for task, _ in opened:
+                        task.cancel()
+                    await asyncio.gather(*(task for task, _ in opened))
+            asyncio.run(scenario())
+            self.assertEqual((data.connects, data.rpc.calls), (0, {}))
+
+    def test_history_trim_with_full_push_storage(self):
+        with loadgate.Dataset(bot, database, big=3, subscriptions=10) as data:
+            data.fill_history(self.up, 5100, up=True)
+            data.reset_counters()
+            with patch.object(database, "_inserts_since_trim", database.HISTORY_TRIM_EVERY):
+                started = time.process_time()
+                database.add_notification(self.up[0], "", "x", 0, up=True, keep=100)
+                self.assertLess(time.process_time() - started, 0.5)
+            self.assertEqual((data.connects, database.get_pushes_last_24h()), (1, database.UP_HISTORY_MAX_ROWS))
 
 
 class TestOutboxLoad(unittest.TestCase):
