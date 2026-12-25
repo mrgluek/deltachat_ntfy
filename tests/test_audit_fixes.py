@@ -442,7 +442,7 @@ class TestAttachDownload(unittest.TestCase):
     def test_post_answers_429_and_503_for_attachment_limits(self):
         for exc, status in ((bot.AttachmentLimited(), 429), (bot.AttachmentBusy(), 503)):
             with self.subTest(status=status), patch("bot.fetch_attachment", AsyncMock(side_effect=exc)), \
-                    patch("bot.database.get_subscribers", return_value=[1]), patch("bot.AUTH_TOKEN", None):
+                    patch("bot.database.get_subscribers", return_value=[(1, 1)]), patch("bot.AUTH_TOKEN", None):
                 bot._rate_limits.clear()
                 req = MagicMock(remote="203.0.113.5")
                 req.headers, req.query, req.match_info, req.path = {"Attach": "https://example.com/a"}, {}, {"topic": "t"}, "/t"
@@ -495,7 +495,7 @@ class TestAttachmentBudgets(unittest.TestCase):
             self.assertIsNotNone(bot.budget_take("ip", "t", 100))
 
     def test_upload_over_budget_gets_429_and_writes_no_file(self):
-        with patch.object(bot, "ATTACH_BYTES_PER_IP_HOUR", 10), patch("bot.database.get_subscribers", return_value=[1]), \
+        with patch.object(bot, "ATTACH_BYTES_PER_IP_HOUR", 10), patch("bot.database.get_subscribers", return_value=[(1, 1)]), \
                 patch("bot.create_attachment_file") as create, patch("bot.AUTH_TOKEN", None):
             bot._rate_limits.clear()
             req = MagicMock(remote="203.0.113.5")
@@ -593,7 +593,7 @@ class TestOutboxFairness(unittest.TestCase):
         with loadgate.Dataset(bot, database, big=300, subscriptions=300) as data:
             ob = Outbox()
             ob._thread = object()
-            with patch.object(bot, "dc_outbox", ob), patch.object(bot, "OUTBOX_MAX_QUEUED", 1000), patch("outbox.MAX_QUEUED", 1000):
+            with patch.object(bot, "dc_outbox", ob), patch("outbox.MAX_QUEUED", 1000):
                 self.assertEqual(run(data.post()).status, 200)
                 self.assertEqual(ob.waiting_total(), 300)
 
@@ -638,7 +638,7 @@ class TestPublishAnswersHonestly(unittest.TestCase):
         self.rpc = loadgate.FakeRpc()
         self.patches = [patch.object(bot, "dc_outbox", self.ob), patch.object(bot, "dc_bot_instance", MagicMock(rpc=self.rpc)),
                         patch.object(bot, "dc_accid", 1), patch.object(bot, "AUTH_TOKEN", None),
-                        patch("bot.database.add_notification"), patch("bot.database.get_subscribers", return_value=[1, 2, 3, 4, 5]),
+                        patch("bot.database.add_notification"), patch("bot.database.get_subscribers", return_value=[(1, 1), (1, 2), (1, 3), (1, 4), (1, 5)]),
                         patch("bot.push_to_listeners")]
         for p in self.patches:
             p.start()
@@ -905,8 +905,10 @@ class TestDeployment(unittest.TestCase):
         self.assertTrue(os.access(ROOT / "docker-entrypoint.sh", os.X_OK))
 
     def test_requirements_are_pinned(self):
-        for line in (ROOT / "requirements.txt").read_text().split():
-            self.assertRegex(line, r"==\d", line)
+        for name in ("requirements.in", "requirements.txt"):
+            for line in (ROOT / name).read_text().splitlines():
+                if line[:1].isalnum():
+                    self.assertRegex(line, r"==\d", line)
 
     def test_every_setting_the_code_reads_reaches_the_container(self):
         import re

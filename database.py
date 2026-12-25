@@ -1,5 +1,6 @@
 import collections
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -12,6 +13,20 @@ _lock = threading.Lock()
 SHOWN_TITLE_CHARS = 250
 SHOWN_MESSAGE_CHARS = 4096
 HISTORY_MAX_ROWS = 1000
+
+
+def _env_int(name, default):
+    try:
+        return int(os.getenv(name) or default)
+    except ValueError:
+        return default
+
+
+# Stored notifications of all topics together (0: no limit). Above it the oldest go first, those of
+# topics nobody is subscribed to before the others. Checked once per HISTORY_TRIM_EVERY inserts.
+HISTORY_MAX_TOTAL_ROWS = _env_int("HISTORY_MAX_TOTAL_ROWS", 20000)
+HISTORY_TRIM_EVERY = 100
+_inserts_since_trim = HISTORY_TRIM_EVERY  # the first insert after a start checks
 
 # Subscribers per topic, kept in memory: a publication reads them once per POST, and they change only
 # through the functions below, which drop the entries they touch. Single process, so no stale reads.
@@ -35,6 +50,47 @@ def _connect(timeout: float = 10.0) -> sqlite3.Connection:
     conn.execute("PRAGMA busy_timeout = 5000;")
     return conn
 
+class SubscriptionLimit(Exception):
+    """A subscription cap is reached; `kind` is "topic" or "user"."""
+
+    def __init__(self, kind):
+        super().__init__(kind)
+        self.kind = kind
+
+
+# A subscription belongs to a chat of one account: chat ids are only unique within an account.
+# acc_id 0 is a row from before the account was stored (see adopt_subscriptions).
+_SUBSCRIPTIONS_SCHEMA = '''
+    CREATE TABLE IF NOT EXISTS {name} (
+        dc_chat_id INTEGER,
+        topic TEXT,
+        created_at INTEGER DEFAULT (strftime('%s','now')),
+        acc_id INTEGER NOT NULL DEFAULT 0,
+        added_by TEXT,
+        PRIMARY KEY (dc_chat_id, topic, acc_id)
+    )
+'''
+
+
+def _migrate_subscriptions(conn):
+    """Adds the account to the primary key of an older table (one transaction, once)."""
+    columns = [row[1] for row in conn.execute("PRAGMA table_info(subscriptions)")]
+    if not columns or "acc_id" in columns:
+        return
+    conn.commit()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.execute(_SUBSCRIPTIONS_SCHEMA.format(name="subscriptions_new"))
+        conn.execute("INSERT INTO subscriptions_new (dc_chat_id, topic, created_at) "
+                     "SELECT dc_chat_id, topic, created_at FROM subscriptions")
+        conn.execute("DROP TABLE subscriptions")
+        conn.execute("ALTER TABLE subscriptions_new RENAME TO subscriptions")
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+
+
 def init_db():
     with _lock:
         conn = _connect()
@@ -53,14 +109,8 @@ def init_db():
             ''')
             
             # Subscriptions table: which chat is subscribed to which topic
-            cursor.execute('''
-                CREATE TABLE IF NOT EXISTS subscriptions (
-                    dc_chat_id INTEGER,
-                    topic TEXT,
-                    created_at INTEGER DEFAULT (strftime('%s','now')),
-                    PRIMARY KEY (dc_chat_id, topic)
-                )
-            ''')
+            _migrate_subscriptions(conn)
+            cursor.execute(_SUBSCRIPTIONS_SCHEMA.format(name="subscriptions"))
             
             # Notifications table: history of notifications for /last
             cursor.execute('''
@@ -105,6 +155,7 @@ def init_db():
             cursor.execute('CREATE INDEX IF NOT EXISTS idx_channels_owner ON channels(owner)')
             # topic lookups (fan-out, topic_in_use) otherwise scan every subscription
             cursor.execute('CREATE INDEX IF NOT EXISTS idx_subscriptions_topic ON subscriptions(topic)')
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_subscriptions_added_by ON subscriptions(added_by)')
 
             conn.commit()
         finally:
@@ -132,13 +183,28 @@ def get_config(key: str) -> str | None:
         finally:
             conn.close()
 
-def subscribe(dc_chat_id: int, topic: str) -> bool:
-    """Subscribe a chat to a topic. Returns True if newly subscribed, False if already subscribed."""
+def subscribe(dc_chat_id: int, topic: str, acc_id: int = 0, added_by: str | None = None,
+              max_per_topic: int = 0, max_per_adder: int = 0) -> bool:
+    """Subscribe a chat to a topic. Returns True if newly subscribed, False if already subscribed.
+    Raises SubscriptionLimit for a new subscription above a cap (0: no cap)."""
     with _lock:
         conn = _connect()
         try:
             cursor = conn.cursor()
-            cursor.execute("INSERT INTO subscriptions (dc_chat_id, topic) VALUES (?, ?)", (dc_chat_id, topic))
+            cursor.execute("SELECT EXISTS(SELECT 1 FROM subscriptions WHERE dc_chat_id = ? AND topic = ? "
+                           "AND acc_id IN (?, 0))", (dc_chat_id, topic, acc_id))
+            if cursor.fetchone()[0]:
+                return False
+            if max_per_topic:
+                cursor.execute("SELECT COUNT(*) FROM subscriptions WHERE topic = ?", (topic,))
+                if cursor.fetchone()[0] >= max_per_topic:
+                    raise SubscriptionLimit("topic")
+            if max_per_adder and added_by is not None:
+                cursor.execute("SELECT COUNT(*) FROM subscriptions WHERE added_by = ?", (added_by,))
+                if cursor.fetchone()[0] >= max_per_adder:
+                    raise SubscriptionLimit("user")
+            cursor.execute("INSERT INTO subscriptions (dc_chat_id, topic, acc_id, added_by) VALUES (?, ?, ?, ?)",
+                           (dc_chat_id, topic, acc_id, added_by))
             conn.commit()
             return True
         except sqlite3.IntegrityError:
@@ -147,13 +213,19 @@ def subscribe(dc_chat_id: int, topic: str) -> bool:
             conn.close()
             _forget_subscribers(topic)
 
-def unsubscribe(dc_chat_id: int, topic: str) -> bool:
+def _of_account(acc_id):
+    """WHERE clause part and parameters for one account's rows (None: any account)."""
+    return ("", ()) if acc_id is None else (" AND acc_id IN (?, 0)", (acc_id,))
+
+def unsubscribe(dc_chat_id: int, topic: str, acc_id: int | None = None) -> bool:
     """Unsubscribe a chat from a topic. Returns True if unsubscribed, False if wasn't subscribed."""
+    clause, params = _of_account(acc_id)
     with _lock:
         conn = _connect()
         try:
             cursor = conn.cursor()
-            cursor.execute("DELETE FROM subscriptions WHERE dc_chat_id = ? AND topic = ?", (dc_chat_id, topic))
+            cursor.execute("DELETE FROM subscriptions WHERE dc_chat_id = ? AND topic = ?" + clause,
+                           (dc_chat_id, topic, *params))
             deleted = cursor.rowcount > 0
             conn.commit()
             return deleted
@@ -161,20 +233,22 @@ def unsubscribe(dc_chat_id: int, topic: str) -> bool:
             conn.close()
             _forget_subscribers(topic)
 
-def get_subscriptions(dc_chat_id: int) -> list[str]:
+def get_subscriptions(dc_chat_id: int, acc_id: int | None = None) -> list[str]:
     """Get all topics a chat is subscribed to."""
+    clause, params = _of_account(acc_id)
     with _lock:
         conn = _connect()
         try:
             cursor = conn.cursor()
-            cursor.execute("SELECT topic FROM subscriptions WHERE dc_chat_id = ?", (dc_chat_id,))
+            cursor.execute("SELECT DISTINCT topic FROM subscriptions WHERE dc_chat_id = ?" + clause,
+                           (dc_chat_id, *params))
             rows = cursor.fetchall()
             return [row[0] for row in rows]
         finally:
             conn.close()
 
-def get_subscribers(topic: str) -> list[int]:
-    """Get all chats subscribed to a topic (a database read only on a cache miss)."""
+def get_subscribers(topic: str) -> list[tuple[int, int]]:
+    """All (account id, chat id) subscribed to a topic (a database read only on a cache miss)."""
     with _cache_lock:
         cached = _subscribers_cache.get(topic)
         if cached is not None:
@@ -185,8 +259,8 @@ def get_subscribers(topic: str) -> list[int]:
         conn = _connect()
         try:
             cursor = conn.cursor()
-            cursor.execute("SELECT dc_chat_id FROM subscriptions WHERE topic = ?", (topic,))
-            subscribers = [row[0] for row in cursor.fetchall()]
+            cursor.execute("SELECT acc_id, dc_chat_id FROM subscriptions WHERE topic = ?", (topic,))
+            subscribers = [(row[0], row[1]) for row in cursor.fetchall()]
         finally:
             conn.close()
     with _cache_lock:
@@ -195,6 +269,52 @@ def get_subscribers(topic: str) -> list[int]:
             while len(_subscribers_cache) > SUBSCRIBERS_CACHE_MAX:
                 _subscribers_cache.popitem(last=False)
     return subscribers
+
+def legacy_subscription_chats() -> list[int]:
+    """Chat ids of subscriptions stored without an account. Channels know their account already and
+    are filled in here, in the same transaction."""
+    with _lock:
+        conn = _connect()
+        try:
+            changed = conn.execute(
+                "UPDATE OR IGNORE subscriptions SET acc_id = (SELECT c.acc_id FROM channels c "
+                "WHERE c.chat_id = subscriptions.dc_chat_id AND c.topic = subscriptions.topic) "
+                "WHERE acc_id = 0 AND EXISTS(SELECT 1 FROM channels c WHERE c.chat_id = subscriptions.dc_chat_id "
+                "AND c.topic = subscriptions.topic AND c.acc_id IS NOT NULL)").rowcount
+            conn.commit()
+            rows = conn.execute("SELECT DISTINCT dc_chat_id FROM subscriptions WHERE acc_id = 0").fetchall()
+        finally:
+            conn.close()
+            _forget_subscribers()
+    return [row[0] for row in rows]
+
+def adopt_subscriptions(accounts: dict[int, int]):
+    """Gives the account-less subscriptions of each chat id in `accounts` that account
+    (one transaction)."""
+    with _lock:
+        conn = _connect()
+        try:
+            conn.executemany("UPDATE OR IGNORE subscriptions SET acc_id = ? WHERE acc_id = 0 AND dc_chat_id = ?",
+                             [(acc_id, chat_id) for chat_id, acc_id in accounts.items()])
+            # left over: the account already had the same subscription
+            conn.executemany("DELETE FROM subscriptions WHERE acc_id = 0 AND dc_chat_id = ?",
+                             [(chat_id,) for chat_id in accounts])
+            conn.commit()
+        finally:
+            conn.close()
+            _forget_subscribers()
+
+def drop_account(acc_id: int):
+    """Forgets the subscriptions and channels of a deleted account."""
+    with _lock:
+        conn = _connect()
+        try:
+            conn.execute("DELETE FROM subscriptions WHERE acc_id = ?", (acc_id,))
+            conn.execute("DELETE FROM channels WHERE acc_id = ?", (acc_id,))
+            conn.commit()
+        finally:
+            conn.close()
+            _forget_subscribers()
 
 def topic_in_use(topic: str) -> bool:
     """True if the topic has a channel or any subscriber (one query)."""
@@ -216,14 +336,15 @@ def add_channel(chat_id: int, topic: str, name: str, owner: str, acc_id: int, in
         conn = _connect()
         try:
             cursor = conn.cursor()
-            cursor.execute("SELECT EXISTS(SELECT 1 FROM subscriptions WHERE topic = ? AND dc_chat_id != ?)",
-                           (topic, chat_id))
+            cursor.execute("SELECT EXISTS(SELECT 1 FROM subscriptions WHERE topic = ? "
+                           "AND NOT (dc_chat_id = ? AND acc_id IN (?, 0)))", (topic, chat_id, acc_id))
             if cursor.fetchone()[0]:
                 return False
             cursor.execute(
                 "INSERT INTO channels (chat_id, topic, name, owner, acc_id, invite) VALUES (?, ?, ?, ?, ?, ?)",
                 (chat_id, topic, name, owner, acc_id, invite))
-            cursor.execute("INSERT OR IGNORE INTO subscriptions (dc_chat_id, topic) VALUES (?, ?)", (chat_id, topic))
+            cursor.execute("INSERT OR IGNORE INTO subscriptions (dc_chat_id, topic, acc_id) VALUES (?, ?, ?)",
+                           (chat_id, topic, acc_id))
             conn.commit()
             return True
         except sqlite3.IntegrityError:
@@ -280,7 +401,9 @@ def delete_channel(topic: str) -> dict | None:
             row = conn.execute("SELECT * FROM channels WHERE topic = ?", (topic,)).fetchone()
             if not row:
                 return None
-            conn.execute("DELETE FROM subscriptions WHERE dc_chat_id = ? AND topic = ?", (row["chat_id"], topic))
+            clause, params = _of_account(row["acc_id"])
+            conn.execute("DELETE FROM subscriptions WHERE dc_chat_id = ? AND topic = ?" + clause,
+                         (row["chat_id"], topic, *params))
             conn.execute("DELETE FROM channels WHERE chat_id = ?", (row["chat_id"],))
             conn.commit()
             return dict(row)
@@ -288,32 +411,54 @@ def delete_channel(topic: str) -> dict | None:
             conn.close()
             _forget_subscribers(topic)
 
-def drop_gone_channels(chat_ids: list[int]) -> int:
+def drop_gone_channels(chats: list[tuple[int, int]]) -> int:
     """Forget channels whose chats no longer exist (one connection for the whole batch).
-    Only chats that are channels are touched; a gone chat that is not a channel (an old
-    private subscription) costs one read and no write. Returns the number removed."""
-    if not chat_ids:
+    `chats` are (account id, chat id), account 0 meaning every account said so. Only chats that are
+    channels are touched; a gone chat that is not a channel (an old private subscription) costs one
+    read and no write. Returns the number removed."""
+    if not chats:
         return 0
-    placeholders = ','.join(['?'] * len(chat_ids))
+    accounts = {}
+    for acc_id, chat_id in chats:
+        accounts.setdefault(chat_id, set()).add(acc_id)
+    placeholders = ','.join(['?'] * len(accounts))
     with _lock:
         conn = _connect()
         try:
             cursor = conn.cursor()
-            cursor.execute(f"SELECT chat_id FROM channels WHERE chat_id IN ({placeholders})", tuple(chat_ids))
-            channel_ids = [row[0] for row in cursor.fetchall()]
-            if not channel_ids:
+            cursor.execute(f"SELECT chat_id, acc_id FROM channels WHERE chat_id IN ({placeholders})", tuple(accounts))
+            gone = [(chat_id, acc_id) for chat_id, acc_id in cursor.fetchall()
+                    if acc_id is None or accounts[chat_id] & {0, acc_id}]
+            if not gone:
                 return 0
-            placeholders = ','.join(['?'] * len(channel_ids))
-            cursor.execute(f"DELETE FROM subscriptions WHERE dc_chat_id IN ({placeholders})", tuple(channel_ids))
-            cursor.execute(f"DELETE FROM channels WHERE chat_id IN ({placeholders})", tuple(channel_ids))
+            for chat_id, acc_id in gone:
+                clause, params = _of_account(acc_id)
+                cursor.execute("DELETE FROM subscriptions WHERE dc_chat_id = ?" + clause, (chat_id, *params))
+                cursor.execute("DELETE FROM channels WHERE chat_id = ?", (chat_id,))
             conn.commit()
             _forget_subscribers()
-            return len(channel_ids)
+            return len(gone)
         finally:
             conn.close()
 
+def _trim_history(cursor):
+    """Keeps at most HISTORY_MAX_TOTAL_ROWS notifications: drops the oldest of topics without
+    subscribers first, then the oldest of all."""
+    if HISTORY_MAX_TOTAL_ROWS <= 0:
+        return
+    excess = cursor.execute("SELECT COUNT(*) FROM notifications").fetchone()[0] - HISTORY_MAX_TOTAL_ROWS
+    if excess <= 0:
+        return
+    cursor.execute("DELETE FROM notifications WHERE id IN (SELECT id FROM notifications WHERE topic NOT IN "
+                   "(SELECT topic FROM subscriptions) ORDER BY id LIMIT ?)", (excess,))
+    excess -= cursor.rowcount
+    if excess > 0:
+        cursor.execute("DELETE FROM notifications WHERE id IN (SELECT id FROM notifications ORDER BY id LIMIT ?)",
+                       (excess,))
+
 def add_notification(topic: str, title: str, message: str, priority: int):
     """Save a notification to the history."""
+    global _inserts_since_trim
     with _lock:
         conn = _connect()
         try:
@@ -334,9 +479,18 @@ def add_notification(topic: str, title: str, message: str, priority: int):
                     SELECT id FROM notifications WHERE topic = ? ORDER BY id DESC LIMIT 1000
                 )
             ''', (topic, topic))
+            _inserts_since_trim += 1
+            if _inserts_since_trim >= HISTORY_TRIM_EVERY:
+                _trim_history(cursor)
+                _inserts_since_trim = 0
             conn.commit()
         finally:
             conn.close()
+
+# "10m", "2h", "30s", a message id or a unix time; anything else is ignored
+_SINCE_RE = re.compile(r"([0-9]{1,12})([smh]?)")
+_SINCE_SECONDS = {"s": 1, "m": 60, "h": 3600}
+
 
 _SHOWN_COLUMNS = (f"id, topic, substr(title, 1, {SHOWN_TITLE_CHARS}) AS title, "
                   f"substr(message, 1, {SHOWN_MESSAGE_CHARS}) AS message, priority, created_at")
@@ -376,28 +530,19 @@ def get_messages_since(topic: str, since: str, limit: int = HISTORY_MAX_ROWS) ->
             query = f"SELECT {_SHOWN_COLUMNS} FROM notifications WHERE topic = ?"
             params = [topic]
             
-            if since and since != 'all':
-                if since.endswith('m') and since[:-1].isdigit():
-                    mins = int(since[:-1])
+            match = _SINCE_RE.fullmatch(since or "")
+            if match:
+                value, unit = int(match.group(1)), match.group(2)
+                if unit:
                     query += " AND created_at >= (CAST(strftime('%s','now') AS INTEGER) - ?)"
-                    params.append(mins * 60)
-                elif since.endswith('h') and since[:-1].isdigit():
-                    hours = int(since[:-1])
-                    query += " AND created_at >= (CAST(strftime('%s','now') AS INTEGER) - ?)"
-                    params.append(hours * 3600)
-                elif since.endswith('s') and since[:-1].isdigit():
-                    secs = int(since[:-1])
-                    query += " AND created_at >= (CAST(strftime('%s','now') AS INTEGER) - ?)"
-                    params.append(secs)
-                elif since.isdigit():
-                    val = int(since)
-                    if val < 1000000000:
-                        query += " AND id > ?"
-                        params.append(val)
-                    else:
-                        query += " AND created_at >= ?"
-                        params.append(val)
-                        
+                    params.append(value * _SINCE_SECONDS[unit])
+                elif value < 1000000000:
+                    query += " AND id > ?"
+                    params.append(value)
+                else:
+                    query += " AND created_at >= ?"
+                    params.append(value)
+
             limit = max(1, min(int(limit), HISTORY_MAX_ROWS))
             # newest rows first so LIMIT keeps the most recent ones, then back to oldest first
             query += " ORDER BY id DESC LIMIT ?"

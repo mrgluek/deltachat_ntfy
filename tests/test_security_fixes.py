@@ -173,7 +173,7 @@ console.log(JSON.stringify({html: result, escaped: escapeHtml(payload)}));
         client.__aexit__ = AsyncMock(return_value=False)
         with patch("bot.database.get_config", return_value="0"), \
                 patch.dict(os.environ, {"ALLOW_PRIVATE_NETWORKS": "0"}), \
-                patch("bot.database.get_subscribers", return_value=[1]), \
+                patch("bot.database.get_subscribers", return_value=[(1, 1)]), \
                 patch("bot._allow_private_networks", return_value=False), \
                 patch("bot.netguard.guarded_session", return_value=client):
             bot._rate_limits.clear()

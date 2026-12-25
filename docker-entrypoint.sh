@@ -6,4 +6,8 @@ if [ ! -w /app/data ] || [ ! -w /home/ntfy/.config/ntfybot ]; then
     echo "On the host, once: stop the bot, run 'chown -R 10001:10001 data', start it again." >&2
     exit 78
 fi
+# The data holds topic names, message history and the account key: no access for other users.
+umask 077
+chmod 700 /app/data /home/ntfy/.config/ntfybot 2>/dev/null \
+    || echo "WARNING: could not restrict access to /app/data (is it owned by uid $(id -u)?)" >&2
 exec "$@"

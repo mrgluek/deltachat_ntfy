@@ -16,7 +16,8 @@ notifications at once, multiplies quickly. Every message the bot sends goes thro
   queueing), so one publisher with many subscribers cannot push others' jobs back; jobs of one
   source keep their order. A source may have MAX_PER_SOURCE jobs waiting, a topic MAX_PER_TOPIC;
   `admit()` tells a caller beforehand whether a batch fits, so it can answer 503 instead of
-  losing part of it.
+  losing part of it. A source with nothing waiting may add NEWCOMER_BATCH jobs above the backlog
+  and class caps (normal and low priority), up to NEWCOMER_EXTRA more jobs in total.
 - Merging and expiry (keys, expires_in) are available but notifications use neither: each one
   is delivered.
 - A backlog is logged (at most once a minute) while BACKLOG_WARN or more messages wait.
@@ -53,6 +54,11 @@ MAX_QUEUED = _env_int("OUTBOX_MAX_QUEUED", 300)
 MAX_PER_SOURCE = _env_int("OUTBOX_MAX_PER_SOURCE", 100)  # waiting jobs of one publisher
 MAX_PER_TOPIC = _env_int("OUTBOX_MAX_PER_TOPIC", 150)    # waiting jobs of one topic
 PRIORITY_STREAK = 3  # urgent/reply sends in a row while normal or low jobs wait
+# A publisher with nothing waiting still gets a small batch of normal or low notifications in when the
+# backlog is full, so a backlog that others filled does not shut everyone else out. Bounded by
+# NEWCOMER_EXTRA.
+NEWCOMER_BATCH = 5
+NEWCOMER_EXTRA = 100
 
 PRIO_URGENT = 0  # notifications with ntfy priority 4-5
 PRIO_REPLY = 1   # command replies
@@ -114,8 +120,14 @@ class Outbox:
         backlog from growing, they must not make a big topic unpublishable."""
         def over(count, cap):
             return count + n > cap and (count > 0 or not batch)
+        newcomer = (priority in (PRIO_NORMAL, PRIO_LOW) and source is not None
+                    and source not in self._n_source and n <= NEWCOMER_BATCH)
+        extra = NEWCOMER_EXTRA if newcomer else 0
         class_cap = self._class_cap(priority)
-        if priority in (PRIO_NORMAL, PRIO_LOW) and self._n_total + n > MAX_QUEUED and (self._n_total > 0 or not batch):
+        if class_cap is not None:
+            class_cap += extra
+        if (priority in (PRIO_NORMAL, PRIO_LOW) and self._n_total + n > MAX_QUEUED + extra
+                and (self._n_total > 0 or not batch)):
             return "backlog"
         if class_cap is not None and over(self._n_prio.get(priority, 0), class_cap):
             return "class"

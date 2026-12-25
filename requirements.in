@@ -1,0 +1,8 @@
+# Direct dependencies. requirements.txt is compiled from this file, with hashes:
+#   uv pip compile --universal --python-version 3.11 --generate-hashes -o requirements.txt requirements.in
+deltabot-cli==8.1.2
+deltachat2[full]==0.10.0
+deltachat-rpc-server==2.73.0
+aiohttp==3.14.5
+qrcode==7.4.2
+emoji==2.16.0

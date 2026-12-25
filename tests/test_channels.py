@@ -57,7 +57,7 @@ class DbCase(unittest.TestCase):
 class TestChannelDatabase(DbCase):
     def test_add_channel_subscribes_its_chat(self):
         self.assertTrue(database.add_channel(42, "alerts", "Alerts", "7", 1, "https://i.delta.chat/#a"))
-        self.assertEqual(database.get_subscribers("alerts"), [42])
+        self.assertEqual(database.get_subscribers("alerts"), [(1, 42)])
         ch = database.get_channel_by_topic("alerts")
         self.assertEqual((ch["chat_id"], ch["name"], ch["owner"], ch["acc_id"], ch["invite"]),
                          (42, "Alerts", "7", 1, "https://i.delta.chat/#a"))
@@ -65,7 +65,7 @@ class TestChannelDatabase(DbCase):
     def test_topic_unique(self):
         database.add_channel(42, "alerts", "Alerts", "7", 1, "x")
         self.assertFalse(database.add_channel(43, "alerts", "Other", "8", 1, "y"))
-        self.assertEqual(database.get_subscribers("alerts"), [42])
+        self.assertEqual(database.get_subscribers("alerts"), [(1, 42)])
         self.assertIsNone(database.get_channel_by_topic("missing"))
 
     def test_topic_in_use(self):
@@ -88,14 +88,14 @@ class TestChannelDatabase(DbCase):
         database.subscribe(5, "alerts")
         self.assertEqual(database.delete_channel("alerts")["chat_id"], 42)
         self.assertIsNone(database.get_channel_by_topic("alerts"))
-        self.assertEqual(database.get_subscribers("alerts"), [5])
+        self.assertEqual(database.get_subscribers("alerts"), [(0, 5)])
         self.assertIsNone(database.delete_channel("alerts"))
 
     def test_add_channel_refuses_topic_with_other_subscriber(self):
         database.subscribe(5, "alerts")  # someone subscribed after the topic check
         self.assertFalse(database.add_channel(42, "alerts", "Alerts", "1:7", 1, "x"))
         self.assertIsNone(database.get_channel_by_topic("alerts"))
-        self.assertEqual(database.get_subscribers("alerts"), [5])
+        self.assertEqual(database.get_subscribers("alerts"), [(0, 5)])
 
     def test_topic_lookups_use_index(self):
         import sqlite3
@@ -112,9 +112,9 @@ class TestChannelDatabase(DbCase):
     def test_drop_gone_channels_only_touches_channels(self):
         database.add_channel(42, "alerts", "Alerts", "7", 1, "x")
         database.subscribe(5, "alerts")
-        self.assertEqual(database.drop_gone_channels([42, 5]), 1)
+        self.assertEqual(database.drop_gone_channels([(1, 42), (1, 5)]), 1)
         self.assertIsNone(database.get_channel_by_topic("alerts"))
-        self.assertEqual(database.get_subscribers("alerts"), [5])
+        self.assertEqual(database.get_subscribers("alerts"), [(0, 5)])
         self.assertEqual(database.drop_gone_channels([]), 0)
 
 
@@ -211,7 +211,7 @@ class TestNewChannelCommand(FingerprintCase):
         b.rpc.get_chat_securejoin_qr_code.assert_called_once_with(1, 42)
         ch = database.get_channels_by_owner(FP_A)[0]
         self.assertRegex(ch["topic"], r"^[A-Za-z0-9]{12}$")
-        self.assertEqual(database.get_subscribers(ch["topic"]), [42])
+        self.assertEqual(database.get_subscribers(ch["topic"]), [(1, 42)])
         text = reply_text(b)
         for part in ("https://i.delta.chat/#INVITE", ch["topic"], f"/send {ch['topic']} **title** message",
                      f"/{ch['topic']}", "password"):
@@ -596,7 +596,7 @@ class TestChannelFanOut(DbCase):
         self.queue.side_effect = Exception("Query returned no rows")  # even with the gone wording
         bot._publish_from_chat(MagicMock(), 1, "alerts", "hello", sender_chat_id=100)
         self.assertIsNotNone(database.get_channel_by_topic("alerts"))
-        self.assertEqual(database.get_subscribers("alerts"), [42])
+        self.assertEqual(database.get_subscribers("alerts"), [(1, 42)])
 
     def test_http_send_error_keeps_live_channel(self):
         self.queue.side_effect = Exception("Query returned no rows")
@@ -632,17 +632,17 @@ class TestChannelFanOut(DbCase):
             for _ in range(3):
                 bot._publish_from_chat(MagicMock(), 1, "other", "hello", sender_chat_id=100)
         touched = [st for st in statements if "channels" in st or "subscriptions" in st]
-        self.assertTrue(any(st.lstrip().upper().startswith("SELECT CHAT_ID FROM CHANNELS") for st in touched))
+        self.assertTrue(any(st.lstrip().upper().startswith("SELECT CHAT_ID, ACC_ID FROM CHANNELS") for st in touched))
         writes = [st for st in touched if st.lstrip().upper().startswith(("DELETE", "INSERT", "UPDATE"))]
         self.assertEqual(writes, [])
-        self.assertEqual(database.get_subscribers("other"), [5])
+        self.assertEqual(database.get_subscribers("other"), [(0, 5)])
 
     def test_gone_channel_is_forgotten(self):
         database.subscribe(5, "alerts")  # a gone private chat: not a channel, left alone
         bot.dc_bot_instance.rpc.get_basic_chat_info.side_effect = GONE
         bot._publish_from_chat(MagicMock(), 1, "alerts", "hello", sender_chat_id=100)
         self.assertIsNone(database.get_channel_by_topic("alerts"))
-        self.assertEqual(database.get_subscribers("alerts"), [5])
+        self.assertEqual(database.get_subscribers("alerts"), [(0, 5)])
 
     def test_other_errors_keep_the_channel(self):
         bot.dc_bot_instance.rpc.get_basic_chat_info.side_effect = Exception("database is locked")

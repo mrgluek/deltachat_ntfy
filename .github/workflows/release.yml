@@ -9,14 +9,15 @@ on:
   push:
     tags: ["v*"]
 
-permissions:
-  contents: write
+permissions: {}
 
 jobs:
   release:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Check the version and take the notes from CHANGELOG.md
         run: |
@@ -55,9 +56,13 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
           RELEASE_REPOSITORY: ${{ github.repository }}
           RELEASE_SERVER: ${{ github.server_url }}
+          NTFY_TOKEN: ${{ secrets.NTFY_PUBLISH_TOKEN }} # the bot's RESERVED_TOKEN
         run: |
           SUBJECT=$(printf '%s\n' "$MESSAGE" | head -n 1)
-          curl -H "Title: $SUBJECT" \
+          AUTH=()
+          if [ -n "$NTFY_TOKEN" ]; then AUTH=(-H "Authorization: Bearer $NTFY_TOKEN"); fi
+          curl "${AUTH[@]}" \
+               -H "Title: $SUBJECT" \
                -H "Tags: robot,gear" \
                -d "Author: $RELEASE_ACTOR
                Link: $RELEASE_SERVER/$RELEASE_REPOSITORY/releases/tag/$RELEASE_TAG" \

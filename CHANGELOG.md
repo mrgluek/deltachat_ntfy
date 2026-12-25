@@ -5,6 +5,37 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.0] - 2026-12-25
+
+### Deploy notes
+- Set `RESERVED_TOKEN` in `.env` and the same value as the Actions secret `NTFY_PUBLISH_TOKEN` to keep publishing release notes to `changelog` once it is reserved. Without `RESERVED_TOKEN`, `changelog` is not reserved.
+- `announcements` and `stats` are reserved from this version on: over HTTP they need a token, from Delta Chat only the admin posts to them.
+- The database gets the account of each subscription at the first start. Rolling back to 1.8.1 keeps working (a `/sub` repeated while rolled back can deliver twice until `/unsub`).
+- `./data` becomes mode 700 (owner uid 10001) when the container starts.
+- Optional: `PROXY_SECRET` (see README, "Behind a reverse proxy").
+
+### Changed
+- Reserved topics (`RESERVED_TOPICS`, `RESERVED_TOKEN`).
+- A subscription belongs to the chat of one account: `/sub`, `/unsub`, `/list`, `/last` and delivery use account and chat together. `/rmaccount` also forgets that account's subscriptions and channels.
+- New subscription caps: 300 chats per topic (`SUBSCRIBERS_MAX_PER_TOPIC`), 50 subscriptions made by one user (`SUBSCRIPTIONS_MAX_PER_USER`). Existing subscriptions stay and are not counted per user.
+- A publication to a topic with more chats than `OUTBOX_MAX_QUEUED` is accepted when nothing is waiting. Priority 4-5 notifications are limited by the urgent class cap, not by the total backlog. A publisher with nothing waiting can add a few notifications to a full backlog.
+- At most 20,000 notifications are kept over all topics (`HISTORY_MAX_TOTAL_ROWS`).
+- A quote reply is published only when the quoted message, if still stored, was sent by the bot.
+- `/url` accepts `http(s)` addresses only; the address is escaped on the web pages.
+- A `since` value that is not a number, message id or `<n>s|m|h` is ignored instead of failing the request.
+- Topic names no longer appear in the log when a chat subscribes by link.
+- `AUTH_TOKEN` documentation says what it covers (HTTP publishing only).
+- `update.sh` deploys a tag only if it is on `main` and drops local tags that GitHub does not have.
+- Every dependency is pinned with hashes (`requirements.in`, `requirements.txt`); GitHub Actions are pinned by commit, and only the release job can write to the repository.
+- Delta Chat core (`deltachat-rpc-server`) 2.73.0 (was 2.71.0). No code change for it.
+
+### Load
+- `/sub`: two more counting queries on the same database connection.
+- History: every 100th stored notification counts the table and, above the cap, deletes the excess. No new timer.
+- Quote reply to a notification: one more `get_message` RPC.
+- First start only: with one account, no RPC and two transactions; with several, one chat lookup per chat subscribed before this version.
+- A first delivery to a chat now costs one chat lookup on its own account and no account-list call.
+
 ## [1.8.1] - 2026-12-19
 
 ### Changed
