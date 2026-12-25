@@ -5,6 +5,39 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.0] - 2026-12-25
+
+The second part of UnifiedPush: subscriptions over WebSocket and a push gateway for Matrix.
+
+### Deploy notes
+- No new settings and no change of the database. Rolling back to 1.9.1 keeps working; phones set to WebSocket then have to be set back to the JSON stream.
+- For Matrix, `/url` must be the public address of the bot as it is entered in the ntfy app.
+- Caddy needs no change. Optional: `stream_close_delay` keeps WebSocket connections open when Caddy reloads its configuration (README, "Reverse Proxy").
+
+### Added
+- `GET /<topic>[,<topic>...]/ws`: the same subscription as `/json` over WebSocket, for ordinary topics too. It runs through the same code: the same limits (one count for both kinds), queue, history, `since` and refusals, which come as a status code before the connection is upgraded. Pings take the place of `keepalive` lines, and a client that answers none is disconnected.
+- Matrix push gateway, with `UNIFIEDPUSH_ENABLED=1`: `GET` and `POST /_matrix/push/v1/notify`. A notification goes to the push topic that its pushkey names, through the same limits as any other push. Only push topics under the bot's own address are accepted, and the bot never requests an address from a notification.
+
+### Changed
+- A connection whose client has stopped reading is dropped as soon as its stream ends. Before, the stream slot was free after 10 seconds, but the connection and up to 64 KB of unsent data stayed until the client went away.
+- `keepalive` lines come every 45 seconds whether or not there were messages in between. Existing `/json` clients see no other change.
+
+### Load
+What runs how often, and over how many items:
+- A WebSocket stream costs what a JSON stream costs: one query when it opens, a check in memory every 5 seconds, one ping and its answer every 45 seconds. No database, no RPC. At most 500 streams of both kinds.
+- A message is made into JSON once for all streams of both kinds.
+- Matrix push: what any push costs, one database transaction. A refused one costs none. The public address is read from the database at most every 30 seconds. At most 1,200 pushes a minute in all.
+- No new timer or thread.
+- Measured with `tests/bench_streams.py` (500 real connections from another process, Python 3.11 in the project's image, three runs each):
+
+| 500 streams | 1.9.1 JSON | 2.0.0 JSON | 2.0.0 WebSocket |
+| --- | --- | --- | --- |
+| idle: CPU ms per minute, all together | 102-182 | 80-160 | 126-173 |
+| one 4 KB push to all: CPU ms | 6.5-6.9 | 6.5-6.8 | 7.7-7.9 |
+| opening one: CPU ms | 0.12-0.14 | 0.13-0.15 | 0.13-0.17 |
+| memory per stream, KB | 15 | 15-16 | 19 |
+- `tests/test_load_gate.py` holds 500 real connections: one push to all of them is one transaction and one JSON text, idle ones do not touch the database, and 500 clients that do not read are all dropped with at most 512 KB queued for each. The tests fail when these bounds are taken out, and the last one fails on 1.9.1.
+
 ## [1.9.1] - 2026-12-25
 
 The bot can be the push server of the ntfy Android app (UnifiedPush, off by default), and its JSON streams now work the way that app uses them.

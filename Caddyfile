@@ -5,7 +5,10 @@
 
 # Example configuration for your domain
 # ntfy.your-domain.com {
-#    reverse_proxy ntfy_bot:8080
+#    reverse_proxy ntfy_bot:8080 {
+#        # Optional: keeps WebSocket connections open when this file is reloaded (see README)
+#        stream_close_delay 24h
+#    }
 # }
 
 # Example for local testing on port 80

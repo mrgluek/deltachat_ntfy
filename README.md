@@ -35,7 +35,7 @@ In group chats where multiple bots are present, you can address this bot specifi
 
 A plain `/help` sent in a group chat is answered in a private 1:1 chat with the sender, so several bots don't flood the group with help texts. Use `/help@ntfy` to show the help in the group itself.
 
-### API Subscription (JSON Stream)
+### API Subscription (JSON Stream and WebSocket)
 
 The bot supports the `ntfy` JSON stream API for programmatic subscriptions. You can use this to integrate with automated agents or scripts.
 
@@ -60,6 +60,7 @@ curl -s "https://ntfy.gluek.info/mytopic,other/json?since=m1042t1766620800"
 - `since=none` sends no history, `since=all` all that is stored. Without `since` a stream sends no history and `poll=1` sends all.
 - After a reconnect with the last `id`, everything newer on any of the topics is sent, each message once. One response has at most 1,000 messages and 4 MB, the newest ones. If a request names ordinary topics and UnifiedPush ones, each kind has half of that, and what one does not use the other gets.
 - An idle stream gets a `keepalive` line every 45 seconds.
+- `wss://ntfy.gluek.info/mytopic,other/ws` is the same over WebSocket: the same parameters, limits and answers, with each JSON object as one text message and pings instead of `keepalive` lines. A client that answers no ping for 45 seconds is disconnected. The bot ignores what a client sends, except pings; more than 100 messages between two pings, or one above 4 KB, end the connection.
 
 The ntfy Android app can use the bot as its server for ordinary topics. Priority, title and text come through; tags and the click link are in the live stream only, not in the history.
 
@@ -69,7 +70,7 @@ With `UNIFIEDPUSH_ENABLED=1` the bot is a push server for [UnifiedPush](https://
 
 On the phone:
 
-1. Install the ntfy app. In its settings set the default server to the address of the bot. Leave the connection protocol on "JSON stream over HTTP" and dismiss the suggestion to switch to WebSocket: the bot does not support that yet.
+1. Install the ntfy app. In its settings set the default server to the address of the bot. Both connection protocols of the app work, "JSON stream over HTTP" and "WebSockets"; see "Reverse Proxy" for the one difference.
 2. In the app that should receive pushes choose ntfy as the UnifiedPush distributor (or register again if it already used ntfy with another server).
 
 How it works:
@@ -80,7 +81,9 @@ How it works:
 - Answers to app servers: `200` accepted, `507` no phone has subscribed to this topic (yet), `410` no phone has asked for it for 30 days (the app server should drop the subscription), `429` over a limit, `413` too large.
 - The bot is open to everyone, so it shares what it has. At most 2,000 topics are registered. When it is full, a new phone gets the place of topics from the address that holds the most: first those that never had a push, then those not seen for longest, never one whose phone is connected. A topic that cannot be registered does not disturb the others on the connection. It gets its pushes while the phone is connected, but not while it is offline, and the app tries again with its hourly check.
 - `up` topics of this exact form cannot be used in chats (`/sub`, `/send`, `/newchannel`) and have no web page. One that a chat or channel used before UnifiedPush was switched on stays an ordinary topic. Names such as `uptime` or `updates` are not affected, but an ordinary topic of exactly this form (`updatesforbots`) that only HTTP clients use becomes a push topic.
-- Not supported: WebSocket, a Matrix push gateway (Matrix apps use the public one), iOS.
+- iOS is not supported.
+
+**Matrix**: the bot is also the push gateway that Matrix apps need for UnifiedPush (`/_matrix/push/v1/notify`), so their pushes do not have to go through a public one. Apps look for it by themselves when they register. Set the public address of the bot with `/url` first, exactly as it is entered in the ntfy app: a homeserver names the push topic by its full address, and the gateway accepts only push topics under its own address. It makes no requests itself. A notification it can never deliver is answered as `rejected`, and the homeserver then removes that registration; after any other error the homeserver tries again. An app that is already registered through another gateway keeps it until it registers again. A homeserver sends one request per notification from its own address, so a big one with many users of this bot may need a higher `UP_RATE_PER_IP`.
 
 While the bot restarts, phones reconnect by themselves. A push that arrives in those seconds gets an error from the reverse proxy and is delivered only if its sender tries again.
 
@@ -189,7 +192,7 @@ You can also manage transports directly in Delta Chat using `/addtransport` and 
 
 | Variable | Description | Default |
 | --- | --- | --- |
-| `AUTH_TOKEN` | Optional bearer token / query param token required for HTTP publishing. It does not apply to `/send`, quote replies or reading a topic (web page and JSON stream): anyone who knows a topic name can do those. | *(empty)* |
+| `AUTH_TOKEN` | Optional bearer token / query param token required for HTTP publishing. It does not apply to `/send`, quote replies or reading a topic (web page and streams): anyone who knows a topic name can do those. | *(empty)* |
 | `DISPLAY_NAME` | Custom display name for the Delta Chat bot profile. | `Ntfy Bot` |
 | `STATUS_TEXT` | Custom bio/status description for the Delta Chat bot profile. | `A Delta Chat bot that emulates a ntfy.sh backend...` |
 | `PORT` | Web server port for HTTP API and web dashboard. | `8080` |
@@ -206,9 +209,9 @@ Docker Compose passes every setting in this README to the container (`docker-com
 | `RATE_LIMIT_MAX` | HTTP publications per client IP per minute | `30` |
 | `TOPIC_RATE_MAX` | Publications per topic per minute, shared by HTTP, `/send` and quote replies | `60` |
 | `CHANNELS_MAX_PER_USER` | Channels one user can create with `/newchannel` (the admin has no limit); also at most 3 `/newchannel` per user per minute | `10` |
-| `MAX_STREAMS_PER_IP` | Open JSON streams per client IP. Phones on one mobile network can share an address: raise it if many use the bot | `10` |
-| `MAX_STREAMS_TOTAL` | Open JSON streams across all clients | `500` |
-| `STREAM_KEEPALIVE_SECONDS` | Seconds between `keepalive` lines on an idle stream (at least 5; the ntfy app gives up after 77) | `45` |
+| `MAX_STREAMS_PER_IP` | Open streams, JSON and WebSocket together, per client IP. Phones on one mobile network can share an address: raise it if many use the bot | `10` |
+| `MAX_STREAMS_TOTAL` | Open streams across all clients | `500` |
+| `STREAM_KEEPALIVE_SECONDS` | Seconds between `keepalive` lines, or WebSocket pings, on a stream (at least 5; the ntfy app gives up after 77) | `45` |
 | `SUBSCRIBE_TOPICS_MAX` | Topics in one subscription request (more: 400) | `150` |
 | `UNIFIEDPUSH_ENABLED` | `1` turns UnifiedPush on (see above); the `UP_...` settings below have no effect without it | *(empty: off)* |
 | `UP_TOKEN` | When set, subscribing to push topics needs it: `Authorization: Bearer`, `X-Auth-Token`, `?auth=` or the password of Basic auth. Pushing never does | *(empty: open to everyone)* |
@@ -246,7 +249,7 @@ Docker Compose passes every setting in this README to the container (`docker-com
 | `NEWCHANNEL_RATE_GLOBAL` | New channels per minute, all users together | `10` |
 | `COMMAND_RATE_MAX` | Commands per Delta Chat user per minute; above it the bot stays silent. Replies that publish or subscribe (quote replies, topic links) have their own limit of 20 a minute | `10` |
 
-IPv6 clients share a /64 bucket, and a /48 for the `UP_...` limits. Rate-limit memory is capped at 50,000 keys. Web views allow 120 requests/minute and JSON endpoints allow 60 connection attempts/minute per IP; `poll=1` uses no open-stream slot. Each stream buffers at most 100 events and 512 KB; a full queue sends a close event, and a write taking over 10 seconds ends the stream. History waiting to be sent is limited to 16 MB per IP and 128 MB in total, of which one IP gets at most a third of what is free (more: 503 with `Retry-After: 30`; responses up to 64 KB do not need room in the total) and has 2 minutes to be read.
+IPv6 clients share a /64 bucket, and a /48 for the `UP_...` limits. Rate-limit memory is capped at 50,000 keys. Web views allow 120 requests/minute, and subscriptions (JSON and WebSocket together) 60 connection attempts/minute per IP; `poll=1` uses no open-stream slot. Each stream buffers at most 100 events and 512 KB; a full queue ends the stream (with a `close` event over JSON), and so does a write that takes over 10 seconds; the connection is then dropped. History waiting to be sent is limited to 16 MB per IP and 128 MB in total, of which one IP gets at most a third of what is free (more: 503 with `Retry-After: 30`; responses up to 64 KB do not need room in the total) and has 2 minutes to be read.
 
 Outbox jobs also have class caps: 100 urgent, 100 replies, 250 normal and 100 low; one chat can have 10 replies waiting. A publisher with nothing waiting can still add up to 5 normal or low jobs when the backlog or that class is full (at most 100 jobs above the caps). Anonymous priority 4–5 notifications above five per topic per minute are delivered at normal queue priority while retaining their displayed priority; a valid `AUTH_TOKEN` exempts publishers from demotion. Temporary attachments share a 200 MB disk budget and are removed after their last send, including failed sends. Overloaded publications return 503 with `Retry-After: 60`; open-stream limits return 429 with `Retry-After: 30`.
 
@@ -295,7 +298,15 @@ To use it:
 2. Uncomment the `caddy` service in `docker-compose.yml`.
 3. Run `docker compose up -d`.
 
-With nginx, keep `proxy_read_timeout` above `STREAM_KEEPALIVE_SECONDS` (the default of 60 seconds is enough) for `/<topic>/json`. The bot asks nginx not to buffer these responses (`X-Accel-Buffering: no`).
+Caddy needs no extra settings for the streams and WebSocket. One difference between the two: when Caddy loads a changed configuration, it closes WebSocket connections with a close message, and the ntfy app then notices only with its own next pings, after 3 to 6 minutes, before it reconnects and gets what it missed. JSON streams stay open. To keep WebSockets open as well, give Caddy time to close them:
+
+```
+reverse_proxy ntfy_bot:8080 {
+    stream_close_delay 24h
+}
+```
+
+With nginx, keep `proxy_read_timeout` above `STREAM_KEEPALIVE_SECONDS` (the default of 60 seconds is enough) for `/<topic>/json`. The bot asks nginx not to buffer these responses (`X-Accel-Buffering: no`). WebSocket needs the upgrade headers in addition: `proxy_http_version 1.1; proxy_set_header Upgrade $http_upgrade; proxy_set_header Connection "upgrade";` for `/<topic>/ws`.
 
 ## Running Tests
 
