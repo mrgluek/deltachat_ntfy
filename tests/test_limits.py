@@ -54,7 +54,7 @@ class TestRateLimits(unittest.TestCase):
         self.assertNotIn('idle', bot._rate_limits)
 
     def test_post_30_per_real_ip(self):
-        with patch.object(bot, 'AUTH_TOKEN', None), patch('bot.database.add_notification'), patch('bot.database.get_subscribers', return_value=[]):
+        with patch.object(bot, 'AUTH_TOKEN', None), patch('bot.database.add_notification', return_value=(1, 1700000000)), patch('bot.database.get_subscribers', return_value=[]):
             for i in range(31):
                 response = asyncio.run(bot.handle_ntfy_post(request(headers={'X-Forwarded-For': f'1.1.1.{i}'})))
                 self.assertEqual(response.status, 200 if i < 30 else 429)
@@ -124,7 +124,7 @@ class TestStreams(unittest.IsolatedAsyncioTestCase):
 
     async def test_poll_uses_no_slot(self):
         with patch.object(bot, 'MAX_STREAMS_TOTAL', 0):
-            await bot.handle_ntfy_json(request(query={'poll': '1'}))
+            await bot.handle_ntfy_json(request(query={'poll': '1', 'since': 'none'}))
         self.assertEqual(bot._stream_total, 0)
         self.assertEqual(bot.listeners, {})
 
@@ -149,7 +149,7 @@ class TestPublisherLimits(unittest.TestCase):
                          patch.object(bot, 'dc_bot_instance', MagicMock()),
                          patch.object(bot, 'dc_accid', 1),
                          patch.object(bot, 'AUTH_TOKEN', None),
-                         patch('bot.database.add_notification'),
+                         patch('bot.database.add_notification', return_value=(1, 1700000000)),
                          patch('bot.database.get_subscribers', return_value=[(1, 1), (1, 2)])]
         for patcher in self.patchers:
             patcher.start()

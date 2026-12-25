@@ -9,7 +9,7 @@ import os
 import tempfile
 import threading
 import time
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import fakes
 
@@ -159,3 +159,34 @@ class Dataset:
         snapshot = {"rpc": dict(self.rpc.calls), "connects": self.connects, "cpu": cpu, "wall": wall,
                     "max_stall": max(gaps) if gaps else 0.0, "threads": {k: set(v) for k, v in self.rpc.threads.items()}}
         return resp, snapshot
+
+    # ---- streams (/<topics>/json) without a network: the handler writes into a list ----
+
+    def fill_history(self, topics, rows, up=False):
+        """`rows` notifications spread over `topics`, the newest now."""
+        now = int(time.time())
+        conn = self.database._connect()
+        try:
+            columns = "topic, title, message, priority, created_at" + (", up" if up else "")
+            conn.executemany(f"INSERT INTO notifications ({columns}) VALUES (?, '', ?, 3, ?{', 1' if up else ''})",
+                             [(topics[i % len(topics)], f"message {i}", now - (rows - i) // 4) for i in range(rows)])
+            conn.commit()
+        finally:
+            conn.close()
+
+    async def open_stream(self, topics, since=None, poll=False, remote=None):
+        """Runs the handler of GET /<topics>/json. Returns (task, list of the lines written so far)."""
+        req = self.request(",".join(topics), remote=remote)
+        req.query = {**({"since": since} if since else {}), **({"poll": "1"} if poll else {})}
+        written = []
+
+        async def write(data):
+            written.extend(data.splitlines())
+        response = MagicMock(prepare=AsyncMock(), write=write)
+        with patch.object(self.bot.web, "StreamResponse", return_value=response):
+            task = asyncio.ensure_future(self.bot.handle_ntfy_json(req))
+            while not task.done() and not written:
+                await asyncio.sleep(0)
+        if poll:
+            await task
+        return task, written

@@ -108,7 +108,7 @@ class TestNotificationsQueued(unittest.TestCase):
         req.query = {}
         req.path = "/alerts"
         fakes.set_body(req, raw)
-        with patch("bot.database.add_notification"), patch("bot.database.get_subscribers", return_value=[(1, 11), (1, 12)]):
+        with patch("bot.database.add_notification", return_value=(1, 1700000000)), patch("bot.database.get_subscribers", return_value=[(1, 11), (1, 12)]):
             return asyncio.run(bot.handle_ntfy_post(req))
 
     def test_priority_mapping(self):
