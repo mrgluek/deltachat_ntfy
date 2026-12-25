@@ -1469,33 +1469,47 @@ def _refuse_push(reason, status, text):
     return web.Response(status=status, text=text, headers={"Retry-After": "60"} if status == 429 else None)
 
 
-async def handle_up_post(request, topic, ip):
-    """A push from an app server (POST or PUT, any content type, no token: the server has none). The
-    body goes to the phone unchanged; nothing is sent to Delta Chat. Costs one database transaction,
-    and a refused one none."""
-    source = _up_source(ip)
+def _refuse_sender(source):
+    """The limit per sending address, charged for every request, as a refusal or None."""
     if not _hit(f"up-ip:{source}", UP_RATE_PER_IP):
         return _refuse_push("limited", 429, "Push rate limit exceeded")
+    return None
+
+
+def _refuse_topic(topic):
+    """Why nobody would get a push to this topic, as a refusal, or None."""
+    if topic in listeners:  # a phone that is connected gets its pushes, whatever the registry says
+        return None
     entry = _up_topics.get(topic)
-    if topic not in listeners:  # a phone that is connected gets its pushes, whatever the registry says
-        if entry is None:
-            # Not a 4xx: some app servers delete the subscription then, and the phone may just not have connected yet
-            return _refuse_push("unknown", 507, "No phone has subscribed to this UnifiedPush topic")
-        if entry.seen < time.time() - UP_TOPIC_TTL_DAYS * 86400:
-            return _refuse_push("expired", 410, "UnifiedPush topic expired: no subscriber for too long")
+    if entry is None:
+        # Not a 4xx: some app servers delete the subscription then, and the phone may just not have connected yet
+        return _refuse_push("unknown", 507, "No phone has subscribed to this UnifiedPush topic")
+    if entry.seen < time.time() - UP_TOPIC_TTL_DAYS * 86400:
+        return _refuse_push("expired", 410, "UnifiedPush topic expired: no subscriber for too long")
+    return None
+
+
+async def _read_push(request):
+    """(the body, None) or (None, refusal)."""
     try:
-        raw = await asyncio.wait_for(read_body(request, UP_MAX_BYTES), BODY_READ_TIMEOUT)
+        return await asyncio.wait_for(read_body(request, UP_MAX_BYTES), BODY_READ_TIMEOUT), None
     except BodyTooLarge:
-        return _refuse_push("body", 413, f"A push can have at most {UP_MAX_BYTES} bytes")
+        return None, _refuse_push("body", 413, f"A push can have at most {UP_MAX_BYTES} bytes")
     except asyncio.TimeoutError:
-        return _refuse_push("body", 408, "Request body too slow")
+        return None, _refuse_push("body", 408, "Request body too slow")
+
+
+async def _accept_push(topic, source, raw):
+    """Stores a push and hands it to the phone: one database transaction. Returns (payload, None) or
+    (None, refusal)."""
     # The shared limits are charged only for a push that is otherwise accepted, and in shares: a few
     # busy senders cannot use up what the others need. No await in between, so nothing is counted twice.
     if (not _fair_share(_hits(f"up-sent:{source}"), _hits("up-all"), UP_RATE_TOTAL)
             or not _hit(f"up-topic:{topic}", UP_TOPIC_RATE_MAX)):
-        return _refuse_push("limited", 429, "Push rate limit exceeded")
+        return None, _refuse_push("limited", 429, "Push rate limit exceeded")
     _hit(f"up-sent:{source}", UP_RATE_TOTAL)
     _hit("up-all", UP_RATE_TOTAL)
+    entry = _up_topics.get(topic)
     if entry is not None:
         entry.pushed = True
     encoding = None
@@ -1506,7 +1520,102 @@ async def handle_up_post(request, topic, ip):
     payload = await asyncio.get_running_loop().run_in_executor(
         None, lambda: store_and_push(topic, "", message, 0, up=True, encoding=encoding, keep=UP_HISTORY_PER_TOPIC))
     up_counts.add("accepted")
+    return payload, None
+
+
+async def handle_up_post(request, topic, ip):
+    """A push from an app server (POST or PUT, any content type, no token: the server has none). The
+    body goes to the phone unchanged; nothing is sent to Delta Chat. Costs one database transaction,
+    and a refused one none."""
+    source = _up_source(ip)
+    refusal = _refuse_sender(source) or _refuse_topic(topic)
+    if refusal is None:
+        raw, refusal = await _read_push(request)
+    if refusal is None:
+        payload, refusal = await _accept_push(topic, source, raw)
+    if refusal is not None:
+        return refusal
     return web.json_response({key: payload[key] for key in ("id", "time", "event", "topic")})
+
+
+# ---- Matrix push gateway: a homeserver posts here, the push goes to the UnifiedPush topic it names ----
+
+_public_url_cache = (0.0, None)
+
+
+def _public_url():
+    """The address set with /url, or None: read from the database at most every 30 seconds."""
+    global _public_url_cache
+    now = time.monotonic()
+    if _public_url_cache[1] is None or now - _public_url_cache[0] > 30:
+        _public_url_cache = (now, database.get_config("bot_url") or "")
+    return _public_url_cache[1] or None
+
+
+def _split_address(url):
+    """((scheme, host), path) of an address, for comparing; None if it is not one."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return None
+    return (parts.scheme.lower(), parts.netloc.lower()), parts.path
+
+
+def matrix_pushkey(raw):
+    """The pushkey of the first device in a Matrix push notification (there is one in practice; ntfy reads
+    only the first too), or None if this is not one."""
+    try:
+        pushkey = json.loads(raw)["notification"]["devices"][0]["pushkey"]
+    except (ValueError, KeyError, IndexError, TypeError, RecursionError):
+        return None
+    return pushkey if isinstance(pushkey, str) and pushkey else None
+
+
+def topic_of_pushkey(pushkey, public_url):
+    """The UnifiedPush topic on this bot that a pushkey (the endpoint the app got) names, or None. The
+    address is only compared, never requested."""
+    own, given = _split_address(public_url), _split_address(pushkey)
+    if own is None or given is None or own[0] != given[0]:
+        return None
+    base = own[1].rstrip("/") + "/"
+    topic = given[1][len(base):]
+    return topic if given[1].startswith(base) and is_up_topic(topic) else None
+
+
+async def handle_matrix_gateway(request):
+    """GET: tells an app that this server is a Matrix push gateway. POST: a notification from a homeserver;
+    the whole body is the push. `rejected` makes the homeserver delete the pusher, so it is used only for a
+    pushkey that will never work here; other failures are status codes, after which it tries again."""
+    if not UNIFIEDPUSH_ENABLED:
+        return web.Response(status=404)
+    if request.method != "POST":
+        if not check_rate_limit(request, bucket="web_view", max_requests=120, window_seconds=60):
+            return web.Response(status=429, headers={"Retry-After": "60"})
+        return web.json_response({"unifiedpush": {"gateway": "matrix"}})
+    source = _up_source(_ip_bucket(get_client_ip(request)))
+    refusal = _refuse_sender(source)
+    if refusal is not None:
+        return refusal
+    raw, refusal = await _read_push(request)
+    if refusal is not None:
+        return refusal
+    pushkey = matrix_pushkey(raw)
+    if pushkey is None:
+        return _refuse_push("body", 400, "Not a Matrix push notification")
+    public_url = await asyncio.get_running_loop().run_in_executor(None, _public_url)
+    if public_url is None:
+        log_throttled(logging.WARNING, "matrix-url", "Matrix push refused: set the bot's public address with /url")
+        return web.Response(status=503, text="The public address of this server is not set")
+    topic = topic_of_pushkey(pushkey, public_url)
+    if topic is None:
+        up_counts.add("unknown")
+        return web.json_response({"rejected": [pushkey]})
+    refusal = _refuse_topic(topic)
+    if refusal is None:
+        _, refusal = await _accept_push(topic, source, raw)
+    if refusal is None:
+        return web.json_response({"rejected": []})
+    return web.json_response({"rejected": [pushkey]}) if refusal.status == 410 else refusal
 
 
 def up_status():
@@ -2998,6 +3107,8 @@ def build_app():
     app.router.add_post('/{topic}', handle_ntfy_post)
     app.router.add_put('/', handle_ntfy_post)
     app.router.add_put('/{topic}', handle_ntfy_post)
+    app.router.add_get('/_matrix/push/v1/notify', handle_matrix_gateway)
+    app.router.add_post('/_matrix/push/v1/notify', handle_matrix_gateway)
     app.router.add_get('/{topic}/json', handle_ntfy_json)
     app.router.add_get('/{topic}/ws', handle_ntfy_ws)
     app.router.add_get('/{topic}/auth', handle_topic_auth)
@@ -4185,6 +4296,8 @@ def url_command(bot, accid, event):
 
     database.set_config("bot_url", url)
     clear_index_cache()
+    global _public_url_cache
+    _public_url_cache = (0.0, None)
     _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=f"✅ Bot URL updated to: {url}"))
 
 @dc_cli.on(events.NewMessage(command="/transports"))

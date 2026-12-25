@@ -257,6 +257,27 @@ class TestStreamLoad(unittest.TestCase):
             self.assertTrue(set(newcomers) <= set(bot._up_topics))
             self.assertEqual(sum(topic in bot._up_topics for topic in heavy), 250)  # all room from the heaviest
 
+    def test_a_matrix_push_is_one_transaction_and_the_refused_ones_none(self):
+        with loadgate.Dataset(bot, database, big=300, subscriptions=1000) as data, \
+                patch.object(bot, "_public_url_cache", (time.monotonic(), "https://push.example.org")):
+            self.register(self.up)
+
+            async def notify(topic, host="push.example.org"):
+                body = json.dumps({"notification": {"devices": [{"pushkey": f"https://{host}/{topic}?up=1"}]}}).encode()
+                request = data.request("", body=body)
+                request.method = "POST"
+                return (await bot.handle_matrix_gateway(request)).status
+
+            async def scenario():
+                data.reset_counters()
+                accepted = {await notify(topic) for topic in self.up[:200]}
+                connects = data.connects
+                refused = {await notify(f"upNOBODY{i:06}") for i in range(200)}
+                refused |= {await notify(topic, "other.example.org") for topic in self.up[:200]}
+                return accepted, connects, refused, data.connects
+            self.assertEqual(asyncio.run(scenario()), ({200}, 200, {507, 200}, 200))
+            self.assertEqual((data.rpc.calls, data.outbox.waiting_total()), ({}, 0))
+
     def test_the_hourly_pass_is_one_transaction_for_2000_topics(self):
         with loadgate.Dataset(bot, database, big=3, subscriptions=10) as data:
             self.register(self.up)
