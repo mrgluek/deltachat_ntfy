@@ -2846,15 +2846,26 @@ class JsonLines:
 
     async def too_slow(self):
         await self.send(_json_line({"event": "close", "message": "too slow"}))
-        await self.finish()
+        await self.finish(STREAM_WRITE_TIMEOUT)
 
-    async def finish(self):
-        async with asyncio.timeout(STREAM_WRITE_TIMEOUT):
+    def _write_through(self):
+        """From here on a write waits until the system has taken all of it, not all but the last 64 KB."""
+        if self.request.transport is not None:
+            self.request.transport.set_write_buffer_limits(0)
+
+    async def finish(self, seconds=HISTORY_SEND_TIMEOUT):
+        """Ends the response once the client has taken it, or fails after `seconds`: the end is not left to
+        aiohttp, which would wait without a limit."""
+        self._write_through()
+        async with asyncio.timeout(seconds):
             await self.response.write_eof()
+            await self.request.writer.drain()  # write_eof does not wait for an HTTP/1.0 client
+        if self.request.transport is not None:
+            self.request.transport.set_write_buffer_limits()  # the connection can serve another request
 
     def abort(self):
-        """Drops the connection. A mere return would keep it, and what is still to be written, for as long
-        as the client does not read."""
+        """Drops the connection and what is still to be written. Without it both would stay for as long as
+        the client does not read."""
         if self.request.transport is not None:
             self.request.transport.abort()
 
@@ -2884,24 +2895,26 @@ class WebSocketFrames(JsonLines):
     async def start(self):
         await self.response.prepare(self.request)
         self.reader = asyncio.ensure_future(self._read())
+        await asyncio.sleep(0)  # it is reading from now on
 
     async def _read(self):
-        """Until the client is gone: notes that it is alive, answers pings, ignores everything else."""
-        while True:
-            message = await self.response.receive()
-            if message.type in (web.WSMsgType.CLOSE, web.WSMsgType.CLOSING, web.WSMsgType.CLOSED, web.WSMsgType.ERROR):
-                return
-            self.heard = True
-            self.incoming += 1
-            if self.incoming > WS_INCOMING_MAX_FRAMES:
-                self.abort()
-                return
-            if message.type == web.WSMsgType.PING:
-                try:
+        """Until the client is gone: notes that it is alive, answers pings, ignores everything else. If the
+        client ends the connection, or breaks the rules, it is dropped: the rest may stay unread."""
+        try:
+            while self.incoming <= WS_INCOMING_MAX_FRAMES:
+                message = await self.response.receive()
+                if message.type in (web.WSMsgType.CLOSING, web.WSMsgType.CLOSED):
+                    return  # ended by finish(), or lost
+                if message.type in (web.WSMsgType.CLOSE, web.WSMsgType.ERROR):
+                    break
+                self.heard = True
+                self.incoming += 1
+                if message.type == web.WSMsgType.PING:
                     async with asyncio.timeout(STREAM_WRITE_TIMEOUT):
                         await self.response.pong(message.data)
-                except (ConnectionError, asyncio.TimeoutError):
-                    return
+        except (ConnectionError, asyncio.TimeoutError):
+            pass
+        self.abort()
 
     async def send(self, lines):
         async with asyncio.timeout(STREAM_WRITE_TIMEOUT):
@@ -2919,9 +2932,11 @@ class WebSocketFrames(JsonLines):
     async def too_slow(self):
         self.abort()
 
-    async def finish(self):  # a poll: here the client expects the end
-        async with asyncio.timeout(STREAM_WRITE_TIMEOUT):
+    async def finish(self, seconds=HISTORY_SEND_TIMEOUT):  # a poll: here the client expects the end
+        self._write_through()
+        async with asyncio.timeout(seconds):
             await self.response.close()
+        self.abort()  # delivered: what is left is the client's side of the closing
 
     def stop(self):
         if self.reader is not None:

@@ -13,7 +13,7 @@ os.environ.setdefault("DB_PATH", "test_ntfy_ws.db")
 import bot
 import test_stream_compat as compat
 import test_unifiedpush as up
-from httpcase import HttpCase, OverWebSocket, silent_peer
+from httpcase import CLOSE_FRAME, HttpCase, OverWebSocket, silent_peer
 from test_unifiedpush import TOPIC, UpCase, basic
 
 
@@ -179,6 +179,87 @@ class TestConnection(WsCase):
                 await self.until(lambda: not server.handler.connections, seconds=5)
             await self.free()
             self.assertEqual(dict(bot._history_unsent), {})
+
+    def leave_a_rest(self, transport):
+        """Writes until the system takes no more and a little, less than 64 KB, stays in this process.
+        Up to there no write waits for the client."""
+        while not transport.get_write_buffer_size():
+            transport.write(b" " * 1000)
+        self.assertLess(transport.get_write_buffer_size(), 60000)
+
+    async def unread(self, path, websocket):
+        sock = await silent_peer(self.client.server, path, websocket)
+        self.addCleanup(sock.close)
+        return sock
+
+    def with_a_rest(self, channel):
+        """A poll whose client has not read all when it comes to the end."""
+        real = channel.finish
+
+        async def finish(self_, *seconds):
+            self.leave_a_rest(self_.request.transport)
+            await real(self_, *seconds)
+        return patch.object(channel, "finish", finish)
+
+    async def no_connection_left(self, transport):
+        await self.until(lambda: not self.client.server.handler.connections)
+        self.assertEqual(transport.get_write_buffer_size(), 0)
+        await self.free()
+
+    async def test_a_client_that_closes_without_reading_keeps_no_connection(self):
+        loop, server = asyncio.get_running_loop(), self.client.server
+        sock = await self.unread("/news/ws", websocket=True)
+        await self.until(lambda: bot.listeners)
+        (connection,) = server.handler.connections
+        transport = connection.transport
+        self.leave_a_rest(transport)
+        await loop.sock_sendall(sock, CLOSE_FRAME)
+        await self.no_connection_left(transport)
+
+        with self.with_a_rest(bot.WebSocketFrames):
+            sock = await self.unread("/news/ws?poll=1", websocket=True)
+            await self.until(lambda: server.handler.connections)
+            (connection,) = server.handler.connections
+            transport = connection.transport
+            await loop.sock_sendall(sock, CLOSE_FRAME)
+            await self.no_connection_left(transport)
+
+    async def test_a_poll_that_is_not_read_to_its_end_keeps_no_connection(self):
+        for channel, path in ((bot.JsonLines, "/news/json?poll=1"), (bot.WebSocketFrames, "/news/ws?poll=1")):
+            with patch.object(channel.finish, "__defaults__", (0.5,)), self.with_a_rest(channel):
+                await self.unread(path, websocket=channel is bot.WebSocketFrames)
+                await self.until(lambda: self.client.server.handler.connections)
+                (connection,) = self.client.server.handler.connections
+                await self.no_connection_left(connection.transport)
+
+    async def test_a_slow_websocket_reader_gets_the_end_of_a_poll(self):
+        with self.with_a_rest(bot.WebSocketFrames):
+            sock = await self.unread("/news/ws?poll=1", websocket=True)
+            await asyncio.sleep(0.3)
+            got = b""
+            while not got.endswith(b"\x88\x02\x03\xe8"):  # close, code 1000
+                part = await asyncio.wait_for(asyncio.get_running_loop().sock_recv(sock, 1 << 20), 3)
+                self.assertTrue(part, "cut off")
+                got = got[-10:] + part
+        await self.until(lambda: not self.client.server.handler.connections)
+
+    async def test_a_slow_reader_gets_a_whole_poll_and_the_connection_serves_the_next(self):
+        for i in range(400):
+            bot.database.add_notification("news", "", f"{i} " + "x" * 4000, 3)
+        loop = asyncio.get_running_loop()
+        for version in ("1.1", "1.0"):
+            with patch.object(bot, "STREAM_WRITE_TIMEOUT", 0.5):  # the whole takes longer, no single write does
+                sock = await silent_peer(self.client.server, "/news/json?poll=1", version=version)
+                self.addCleanup(sock.close)
+                await asyncio.sleep(0.3)
+                got = b""
+                while f'"message": "399 '.encode() not in got or not got.endswith(b"\n"):
+                    got += await asyncio.wait_for(loop.sock_recv(sock, 65536), 3)
+                    await asyncio.sleep(0.001)
+            self.assertEqual(got.count(b'"event": "message"'), 400)
+            if version == "1.1":
+                await loop.sock_sendall(sock, b"GET /news/auth HTTP/1.1\r\nHost: x\r\n\r\n")
+                self.assertIn(b"200 OK", await asyncio.wait_for(loop.sock_recv(sock, 65536), 3))
 
 
 if __name__ == "__main__":

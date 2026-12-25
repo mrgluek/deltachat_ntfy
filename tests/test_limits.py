@@ -14,6 +14,7 @@ def request(remote='203.0.113.1', headers=None, query=None):
     req.match_info = {'topic': 'limits'}
     req.path = '/limits'
     fakes.set_body(req, b'hello')
+    req.writer.drain = AsyncMock()
     return req
 
 

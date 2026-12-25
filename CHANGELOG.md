@@ -19,7 +19,7 @@ The second part of UnifiedPush: subscriptions over WebSocket and a push gateway 
 - Matrix push gateway, with `UNIFIEDPUSH_ENABLED=1`: `GET` and `POST /_matrix/push/v1/notify`. A notification goes to the push topic that its pushkey names, through the same limits as any other push. Only push topics under the bot's own address are accepted, and the bot never requests an address from a notification.
 
 ### Changed
-- A connection whose client has stopped reading is dropped as soon as its stream ends. Before, the stream slot was free after 10 seconds, but the connection and up to 64 KB of unsent data stayed until the client went away.
+- A connection does not outlive its stream when the client has stopped reading: it is dropped with the stream, and after `poll=1` when the client has not taken the rest of the answer within 2 minutes. Before, the stream slot was free, but the connection and up to 64 KB of unsent data stayed until the client went away. A slow client still gets the whole answer.
 - `keepalive` lines come every 45 seconds whether or not there were messages in between. Existing `/json` clients see no other change.
 
 ### Load

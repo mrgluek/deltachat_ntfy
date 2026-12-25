@@ -142,7 +142,10 @@ class OverWebSocket:
         return frames
 
 
-async def silent_peer(server, path, websocket=False):
+CLOSE_FRAME = b"\x88\x82\x00\x00\x00\x00\x03\xe8"  # masked, code 1000
+
+
+async def silent_peer(server, path, websocket=False, version="1.1"):
     """A client that sends its request and then never reads."""
     sock = socket.socket()
     sock.setblocking(False)
@@ -151,5 +154,5 @@ async def silent_peer(server, path, websocket=False):
     await loop.sock_connect(sock, (server.host, server.port))
     upgrade = ("Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n"
                "Sec-WebSocket-Key: MDEyMzQ1Njc4OWFiY2RlZg==\r\n") if websocket else ""
-    await loop.sock_sendall(sock, f"GET {path} HTTP/1.1\r\nHost: x\r\n{upgrade}\r\n".encode())
+    await loop.sock_sendall(sock, f"GET {path} HTTP/{version}\r\nHost: x\r\n{upgrade}\r\n".encode())
     return sock

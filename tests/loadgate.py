@@ -178,6 +178,7 @@ class Dataset:
         """Runs the handler of GET /<topics>/json. Returns (task, list of the lines written so far)."""
         req = self.request(",".join(topics), remote=remote)
         req.query = {**({"since": since} if since else {}), **({"poll": "1"} if poll else {})}
+        req.writer.drain = AsyncMock()
         written = []
 
         async def write(data):
