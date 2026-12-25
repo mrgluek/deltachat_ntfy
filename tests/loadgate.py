@@ -182,7 +182,7 @@ class Dataset:
 
         async def write(data):
             written.extend(data.splitlines())
-        response = MagicMock(prepare=AsyncMock(), write=write)
+        response = MagicMock(prepare=AsyncMock(), write=write, write_eof=AsyncMock())
         with patch.object(self.bot.web, "StreamResponse", return_value=response):
             task = asyncio.ensure_future(self.bot.handle_ntfy_json(req))
             while not task.done() and not written:

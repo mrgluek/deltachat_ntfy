@@ -69,6 +69,7 @@ class TestStreams(unittest.IsolatedAsyncioTestCase):
         self.response = MagicMock()
         self.response.prepare = AsyncMock()
         self.response.write = AsyncMock()
+        self.response.write_eof = AsyncMock()
         self.patcher = patch('bot.web.StreamResponse', return_value=self.response)
         self.patcher.start()
         self.addCleanup(self.patcher.stop)

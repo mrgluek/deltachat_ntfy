@@ -23,6 +23,7 @@ os.environ.setdefault("DB_PATH", "test_ntfy_loadgate.db")
 import bot
 import database
 import loadgate
+from httpcase import HttpCase, OverWebSocket, silent_peer
 from outbox import Outbox, PRIO_NORMAL
 
 
@@ -291,6 +292,82 @@ class TestStreamLoad(unittest.TestCase):
                 database.add_notification(self.up[0], "", "x", 0, up=True, keep=100)
                 self.assertLess(time.process_time() - started, 0.5)
             self.assertEqual((data.connects, database.get_pushes_last_24h()), (1, database.UP_HISTORY_MAX_ROWS))
+
+
+class TestFiveHundredConnections(OverWebSocket, HttpCase):
+    """500 real connections (MAX_STREAMS_TOTAL) to the web server in this process."""
+
+    settings = {"UNIFIEDPUSH_ENABLED": True, "_LEGACY_UP_SHAPED": frozenset()}
+    PEERS = 500
+
+    async def asyncSetUp(self):
+        import resource
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if soft != resource.RLIM_INFINITY and soft < 4096:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (4096 if hard == resource.RLIM_INFINITY else min(4096, hard), hard))
+            self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, (soft, hard))
+        await super().asyncSetUp()
+        self.connects, real = 0, database._connect
+
+        def counting(*a, **k):
+            self.connects += 1
+            return real(*a, **k)
+        self.start(patch.object(database, "_connect", counting))
+
+    def address(self, i):
+        return f"198.51.{i // 250}.{i % 250 + 1}"
+
+    async def open_all(self, topics):
+        return [await self.stream(topics(i), "none", ip=self.address(i)) for i in range(self.PEERS)]
+
+    async def test_one_push_to_500_websockets_is_one_transaction_and_one_json_line(self):
+        topic = "upAbCd1234EfGh"
+        frames = await self.open_all(lambda i: f"{topic},own{i}")
+        self.connects = 0
+        with patch.object(bot.json, "dumps", wraps=json.dumps) as dumps:
+            self.assertEqual((await self.post(topic, b"\xff" * 4096)).status, 200)
+            for stream in frames:
+                self.assertEqual((await stream.next())["topic"], topic)
+        self.assertEqual(self.connects, 1)
+        self.assertLessEqual(dumps.call_count, 2)
+
+    async def test_500_idle_websockets_do_not_touch_the_database(self):
+        pings, real = [], bot.WebSocketFrames.keepalive
+
+        async def counting(channel, topics):
+            pings.append(self.connects)
+            await real(channel, topics)
+        with patch.object(bot, "STREAM_KEEPALIVE_SECONDS", 1), patch.object(bot, "STREAM_CHECK_SECONDS", 0.2), \
+                patch.object(bot.WebSocketFrames, "keepalive", counting):
+            readers = []
+            for i in range(self.PEERS):  # the client answers pings while it reads
+                stream = await self.stream(f"t{i}", "none", ip=self.address(i))
+                readers.append(asyncio.ensure_future(stream.next(timeout=60)))
+            self.connects = 0
+            pings.clear()
+            await self.until(lambda: len(pings) >= 3 * self.PEERS, seconds=30)
+            self.assertEqual((set(pings), self.connects, len(bot.listeners)), ({0}, 0, self.PEERS))
+            for reader in readers:
+                reader.cancel()
+            await asyncio.gather(*readers, return_exceptions=True)
+
+    async def test_500_peers_that_do_not_read_are_all_let_go(self):
+        server = self.client.server
+        with patch.object(bot, "STREAM_WRITE_TIMEOUT", 0.5, create=True), patch.object(bot, "MAX_STREAMS_PER_IP", self.PEERS), \
+                patch.object(bot, "check_rate_limit", return_value=True):
+            for i in range(self.PEERS):
+                sock = await silent_peer(server, "/news/ws" if i % 2 else "/news/json", websocket=bool(i % 2))
+                self.addCleanup(sock.close)
+            await self.until(lambda: len(bot.listeners.get("news", ())) == self.PEERS, seconds=20)
+            streams, most = list(bot.listeners["news"]), 0
+            for i in range(200):
+                await asyncio.to_thread(bot.store_and_push, "news", "", "x" * 60000, 3)
+                most = max(most, *(stream.queued_bytes for stream in streams))
+                if not bot.listeners:
+                    break
+            await self.until(lambda: not bot.listeners and not server.handler.connections, seconds=20)
+        self.assertLessEqual(most, bot.STREAM_QUEUE_MAX_BYTES)
+        self.assertEqual(bot._stream_total, 0)
 
 
 class TestOutboxLoad(unittest.TestCase):

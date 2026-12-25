@@ -47,7 +47,8 @@ import collections
 # Initialize logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger("ntfy_bot")
-VERSION = "1.9.1"
+logging.getLogger("aiohttp.websocket").setLevel(logging.ERROR)  # it logs what clients ask for
+VERSION = "2.0.0"
 # Attachments over 64 KB are not downloaded automatically. Not 1 byte: the core then also defers
 # every plain text message (commands, links) to a one-by-one "download later", which delays replies.
 DOWNLOAD_LIMIT = 65536
@@ -200,6 +201,9 @@ listeners = {} # Pub/Sub for JSON streams
 STREAM_QUEUE_MAX = 100
 STREAM_QUEUE_MAX_BYTES = 512 * 1024  # waiting for one stream
 STREAM_KEEPALIVE_SECONDS = max(5, _env_int("STREAM_KEEPALIVE_SECONDS", 45))  # the ntfy app gives up after 77 s
+STREAM_WRITE_TIMEOUT = 10  # for a client to take what is written to it
+WS_INCOMING_MAX_BYTES = 4096  # one message from a WebSocket client; there is nothing it has to say
+WS_INCOMING_MAX_FRAMES = 100  # between two pings
 STREAM_CHECK_SECONDS = 5  # how soon the slot of a stream whose client is gone is free again
 SUBSCRIBE_TOPICS_MAX = _env_int("SUBSCRIBE_TOPICS_MAX", 150)  # topics in one subscription request
 # History being sent. A client that reads slowly keeps its part in memory, so there is a bound per
@@ -2706,10 +2710,134 @@ def _history_chunks(topics, since):
     return (rows[-1]["id"] if rows else 0), chunks
 
 
+class JsonLines:
+    """A subscription as one JSON object a line (GET /<topics>/json)."""
+
+    def __init__(self, request):
+        self.request = request
+        self.response = web.StreamResponse(headers={
+            'Content-Type': 'application/x-ndjson; charset=utf-8', 'Cache-Control': 'no-cache',
+            'Connection': 'keep-alive', 'Access-Control-Allow-Origin': '*',
+            'X-Accel-Buffering': 'no'})  # nginx: pass each line on at once
+
+    @property
+    def gone(self):
+        return self.request.transport is None
+
+    async def start(self):
+        await self.response.prepare(self.request)
+
+    async def send(self, lines):
+        # asyncio.timeout, not wait_for: that one loses a cancellation on Python 3.11 when the write has just finished
+        async with asyncio.timeout(STREAM_WRITE_TIMEOUT):
+            await self.response.write(lines)
+
+    async def keepalive(self, topics):
+        await self.send(_json_line({"event": "keepalive", "time": int(time.time()), "topic": topics}))
+
+    async def too_slow(self):
+        await self.send(_json_line({"event": "close", "message": "too slow"}))
+        await self.finish()
+
+    async def finish(self):
+        async with asyncio.timeout(STREAM_WRITE_TIMEOUT):
+            await self.response.write_eof()
+
+    def abort(self):
+        """Drops the connection. A mere return would keep it, and what is still to be written, for as long
+        as the client does not read."""
+        if self.request.transport is not None:
+            self.request.transport.abort()
+
+    def stop(self):
+        pass
+
+
+class WebSocketFrames(JsonLines):
+    """The same as one WebSocket text message per JSON object (GET /<topics>/ws), with pings for keepalives.
+
+    The ntfy app reconnects after a broken connection, but not after a close message (only once its own ping
+    fails, minutes later). So a stream never ends with one, unless the client breaks the protocol."""
+
+    def __init__(self, request):
+        self.request = request
+        # No compression: it takes some 300 KB of memory per connection. Pings are answered in _read.
+        self.response = web.WebSocketResponse(autoping=False, compress=False, max_msg_size=WS_INCOMING_MAX_BYTES,
+                                              timeout=STREAM_WRITE_TIMEOUT)
+        self.reader = None
+        self.heard = True
+        self.incoming = 0
+
+    @property
+    def gone(self):
+        return self.request.transport is None or self.reader.done()
+
+    async def start(self):
+        await self.response.prepare(self.request)
+        self.reader = asyncio.ensure_future(self._read())
+
+    async def _read(self):
+        """Until the client is gone: notes that it is alive, answers pings, ignores everything else."""
+        while True:
+            message = await self.response.receive()
+            if message.type in (web.WSMsgType.CLOSE, web.WSMsgType.CLOSING, web.WSMsgType.CLOSED, web.WSMsgType.ERROR):
+                return
+            self.heard = True
+            self.incoming += 1
+            if self.incoming > WS_INCOMING_MAX_FRAMES:
+                self.abort()
+                return
+            if message.type == web.WSMsgType.PING:
+                try:
+                    async with asyncio.timeout(STREAM_WRITE_TIMEOUT):
+                        await self.response.pong(message.data)
+                except (ConnectionError, asyncio.TimeoutError):
+                    return
+
+    async def send(self, lines):
+        async with asyncio.timeout(STREAM_WRITE_TIMEOUT):
+            for line in lines.splitlines():  # JSON text has no line breaks of its own
+                await self.response.send_frame(line, web.WSMsgType.TEXT)
+
+    async def keepalive(self, topics):
+        if not self.heard:  # not even a pong since the last ping
+            raise ConnectionResetError
+        self.heard = False
+        self.incoming = 0
+        async with asyncio.timeout(STREAM_WRITE_TIMEOUT):
+            await self.response.ping()
+
+    async def too_slow(self):
+        self.abort()
+
+    async def finish(self):  # a poll: here the client expects the end
+        async with asyncio.timeout(STREAM_WRITE_TIMEOUT):
+            await self.response.close()
+
+    def stop(self):
+        if self.reader is not None:
+            self.reader.cancel()
+
+
+def _json_line(payload):
+    return json.dumps(payload).encode('utf-8') + b'\n'
+
+
 async def handle_ntfy_json(request):
-    """GET /<topic>[,<topic>...]/json: one JSON object a line. A stream first joins the listeners and
-    then reads the history, so nothing published in between is lost; what is in both is sent once.
-    Refusals come before the response starts: the ntfy app reconnects at once after a clean close."""
+    return await serve_subscription(request, JsonLines(request))
+
+
+async def handle_ntfy_ws(request):
+    channel = WebSocketFrames(request)
+    if not channel.response.can_prepare(request):
+        return web.Response(status=400, text="This address is for WebSocket connections")
+    return await serve_subscription(request, channel)
+
+
+async def serve_subscription(request, channel):
+    """GET /<topic>[,<topic>...]/json or /ws. A stream first joins the listeners and then reads the
+    history, so nothing published in between is lost; what is in both is sent once. Refusals come before
+    the response starts: the ntfy app reconnects at once after a clean close."""
     global _stream_total
     if not check_rate_limit(request, bucket="json_stream", max_requests=60):
         return web.Response(status=429, headers={"Retry-After": "60"})
@@ -2734,19 +2862,6 @@ async def handle_ntfy_json(request):
                 return web.Response(status=429, headers={"Retry-After": "30"})
             _stream_total += 1
             _stream_counts[ip] = _stream_counts.get(ip, 0) + 1
-    response = web.StreamResponse(headers={
-        'Content-Type': 'application/x-ndjson; charset=utf-8', 'Cache-Control': 'no-cache',
-        'Connection': 'keep-alive', 'Access-Control-Allow-Origin': '*',
-        'X-Accel-Buffering': 'no'})  # nginx: pass each line on at once
-
-    # asyncio.timeout, not wait_for: that one loses a cancellation on Python 3.11 when the write has just finished
-    async def write_raw(data):
-        async with asyncio.timeout(10):
-            await response.write(data)
-
-    async def write(payload):
-        await write_raw(json.dumps(payload).encode('utf-8') + b'\n')
-
     try:
         if not poll:
             stream = Stream(ip)
@@ -2773,44 +2888,47 @@ async def handle_ntfy_json(request):
             unsent = size
             _count_unsent(ip, size)
 
-        await response.prepare(request)
-        await write({"id": f"ntfy-{int(time.time()*1000)}", "time": int(time.time()),
-                     "event": "open", "topic": requested})
+        await channel.start()
+        await channel.send(_json_line({"id": f"ntfy-{int(time.time()*1000)}", "time": int(time.time()),
+                                       "event": "open", "topic": requested}))
         async with asyncio.timeout(HISTORY_SEND_TIMEOUT):
             while history:
                 chunk = history.popleft()
-                await write_raw(chunk)
+                await channel.send(chunk)
                 unsent -= len(chunk)
                 _count_unsent(ip, -len(chunk))
         if poll:
-            return response
+            await channel.finish()
+            return channel.response
         keepalive_at = loop.time() + STREAM_KEEPALIVE_SECONDS
         while True:
             if stream.dropped:
-                await write({"event": "close", "message": "too slow"})
+                await channel.too_slow()
                 break
+            wait = keepalive_at - loop.time()
+            if wait <= 0:
+                await channel.keepalive(requested)
+                keepalive_at = loop.time() + STREAM_KEEPALIVE_SECONDS
+                continue
             try:
-                async with asyncio.timeout(min(STREAM_CHECK_SECONDS, keepalive_at - loop.time())):
+                async with asyncio.timeout(min(STREAM_CHECK_SECONDS, wait)):
                     item = await stream.q.get()
             except asyncio.TimeoutError:
-                if request.transport is None:  # the client is gone
+                if channel.gone:
                     break
-                if loop.time() < keepalive_at:
-                    continue
-                await write({"event": "keepalive", "time": int(time.time()), "topic": requested})
-            else:
-                if stream.dropped:
-                    continue
-                rowid, line = item
-                stream.queued_bytes -= len(line)
-                if rowid <= sent_rowid:
-                    continue  # already sent from the history
-                await write_raw(line)
-            keepalive_at = loop.time() + STREAM_KEEPALIVE_SECONDS
+                continue
+            if stream.dropped:
+                continue
+            rowid, line = item
+            stream.queued_bytes -= len(line)
+            if rowid > sent_rowid:  # else already sent from the history
+                await channel.send(line)
     except (asyncio.CancelledError, ConnectionError, asyncio.TimeoutError):
         if stream:
             stream.dropped = True
+        channel.abort()
     finally:
+        channel.stop()
         _count_unsent(ip, -unsent)
         if stream:
             for topic in topics:
@@ -2824,7 +2942,7 @@ async def handle_ntfy_json(request):
                 _stream_counts[ip] -= 1
                 if not _stream_counts[ip]:
                     del _stream_counts[ip]
-    return response
+    return channel.response
 
 
 def _count_unsent(ip, size):
@@ -2881,6 +2999,7 @@ def build_app():
     app.router.add_put('/', handle_ntfy_post)
     app.router.add_put('/{topic}', handle_ntfy_post)
     app.router.add_get('/{topic}/json', handle_ntfy_json)
+    app.router.add_get('/{topic}/ws', handle_ntfy_ws)
     app.router.add_get('/{topic}/auth', handle_topic_auth)
     app.router.add_get('/{topic}', handle_topic_view)
     return app
