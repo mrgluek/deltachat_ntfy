@@ -64,7 +64,7 @@ class HttpCase(unittest.IsolatedAsyncioTestCase):
         bot._stream_counts.clear()
         bot._stream_total = 0
         database._forget_subscribers()
-        for name in ("_up_topics", "_up_saved", "_up_new_by_ip", "_history_unsent"):
+        for name in ("_up_topics", "_up_new_by_ip", "_history_unsent"):
             if hasattr(bot, name):
                 getattr(bot, name).clear()
 

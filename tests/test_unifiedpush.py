@@ -31,8 +31,12 @@ class UpCase(HttpCase):
         await super().asyncSetUp()
         bot.up_counts = bot.DayCounter()
 
-    async def register(self, *topics):
-        await self.poll(",".join(topics or (TOPIC,)))
+    async def register(self, *topics, ip="198.51.100.7"):
+        await self.poll(",".join(topics or (TOPIC,)), ip=ip)
+
+    def age(self, days, *topics):
+        for topic in topics:
+            bot._up_topics[topic].seen -= int(days * DAY)
 
 
 class TestDiscovery(UpCase):
@@ -132,16 +136,16 @@ class TestRegistry(UpCase):
 
     async def test_an_expired_topic_answers_410_unless_a_phone_is_connected(self):
         await self.register()
-        bot._up_topics[TOPIC] -= bot.UP_TOPIC_TTL_DAYS * DAY + 60
+        self.age(bot.UP_TOPIC_TTL_DAYS + 1, TOPIC)
         self.assertEqual((await self.post(TOPIC)).status, 410)
         await self.stream(TOPIC, "none")
-        bot._up_topics[TOPIC] -= bot.UP_TOPIC_TTL_DAYS * DAY + 60
+        self.age(bot.UP_TOPIC_TTL_DAYS + 1, TOPIC)
         self.assertEqual((await self.post(TOPIC)).status, 200)
 
     async def test_a_phone_that_was_connected_for_longer_than_the_ttl_does_not_expire_when_it_leaves(self):
         with patch.object(bot, "STREAM_CHECK_SECONDS", 0.05):
             stream = await self.stream(TOPIC, "none")
-            bot._up_topics[TOPIC] -= bot.UP_TOPIC_TTL_DAYS * DAY + 60
+            self.age(bot.UP_TOPIC_TTL_DAYS + 1, TOPIC)
             stream.response.close()
             await self.until(lambda: not bot.listeners)
         self.assertEqual((await self.post(TOPIC)).status, 200)
@@ -151,12 +155,12 @@ class TestRegistry(UpCase):
         await self.stream(TOPIC, "none")
         old = int(time.time()) - 2 * bot.UP_TOPIC_TTL_DAYS * DAY - 60
         for topic in (TOPIC, OTHER):
-            bot._up_topics[topic] = bot._up_saved[topic] = old
-        database.up_topics_save({TOPIC: old, OTHER: old})
+            bot._up_topics[topic].seen = bot._up_topics[topic].saved = old
+        database.up_topics_save({TOPIC: (old, "x"), OTHER: (old, "x")})
         bot.up_housekeeping()
         stored = database.up_topics_load()
-        self.assertEqual(list(stored), [TOPIC])
-        self.assertAlmostEqual(stored[TOPIC], time.time(), delta=5)
+        self.assertEqual([row[0] for row in stored], [TOPIC])
+        self.assertAlmostEqual(stored[0][1], time.time(), delta=5)
         self.assertEqual(list(bot._up_topics), [TOPIC])
 
     async def test_topics_and_pushes_survive_a_restart(self):
@@ -186,12 +190,43 @@ class TestLimits(UpCase):
             self.assertEqual(statuses, [200, 200, 200, 429])
             self.assertEqual((await self.post(TOPIC, ip="203.0.113.10")).status, 200)
 
-    async def test_topic_and_total_limits(self):
+    async def test_topic_limit(self):
         await self.register(TOPIC, OTHER)
-        with patch.object(bot, "UP_TOPIC_RATE_MAX", 2), patch.object(bot, "UP_RATE_TOTAL", 3):
-            results = [await self.post(topic) for topic in (TOPIC, TOPIC, TOPIC, OTHER, OTHER)]
-        self.assertEqual([r.status for r in results], [200, 200, 429, 200, 429])
+        with patch.object(bot, "UP_TOPIC_RATE_MAX", 2):
+            results = [await self.post(topic) for topic in (TOPIC, TOPIC, TOPIC, OTHER)]
+        self.assertEqual([r.status for r in results], [200, 200, 429, 200])
         self.assertEqual(results[2].headers["Retry-After"], "60")
+
+    async def test_four_busy_senders_leave_room_for_the_others(self):
+        topics = [f"upBUSY{i:08}" for i in range(20)]
+        await self.register(TOPIC, *topics)
+        for n in range(150):  # the limits scaled down by ten: 30 per address, 120 in total
+            with patch.object(bot, "UP_RATE_PER_IP", 30), patch.object(bot, "UP_RATE_TOTAL", 120):
+                await self.post(topics[n % 20], ip=f"203.0.113.{n % 4}")
+        with patch.object(bot, "UP_RATE_TOTAL", 120):
+            statuses = [(await self.post(TOPIC, ip="192.0.2.1")).status for _ in range(10)]
+        self.assertEqual(statuses, [200] * 10)
+
+    async def test_the_total_is_never_exceeded(self):
+        topics = [f"upBUSY{i:08}" for i in range(20)]
+        await self.register(*topics)
+        with patch.object(bot, "UP_RATE_TOTAL", 40):
+            statuses = [(await self.post(topics[n % 20], ip=f"203.0.113.{n % 100}")).status for n in range(200)]
+        self.assertLessEqual(statuses.count(200), 40)
+        self.assertGreater(statuses.count(200), 30)
+
+    async def test_one_ipv6_site_is_one_sender(self):
+        await self.register(TOPIC)
+        with patch.object(bot, "UP_RATE_PER_IP", 3):
+            statuses = [(await self.post(TOPIC, ip=f"2001:db8:1:{n}::1")).status for n in range(5)]
+        self.assertEqual(statuses, [200, 200, 200, 429, 429])
+
+    async def test_a_refused_body_costs_nobody_else_anything(self):
+        await self.register()
+        with patch.object(bot, "UP_RATE_TOTAL", 1), patch.object(bot, "UP_TOPIC_RATE_MAX", 1):
+            for _ in range(3):
+                self.assertEqual((await self.post(TOPIC, b"x" * 5000)).status, 413)
+            self.assertEqual((await self.post(TOPIC)).status, 200)
 
     async def test_pushes_to_nowhere_do_not_use_up_the_total(self):
         await self.register()
@@ -200,26 +235,90 @@ class TestLimits(UpCase):
                 self.assertEqual((await self.post(OTHER)).status, 507)
             self.assertEqual((await self.post(TOPIC)).status, 200)
 
-    async def test_new_topics_per_address_and_day(self):
-        with patch.object(bot, "UP_NEW_TOPICS_PER_IP_DAY", 2):
-            await self.register(TOPIC, OTHER)
-            response = await self.client.get(f"/{TOPIC},upNEW111111111/json", headers={"X-Forwarded-For": "198.51.100.7"})
-            self.assertEqual((response.status, response.headers["Retry-After"]), (429, "300"))
-            self.assertEqual((bot.listeners, bot._stream_total), ({}, 0))
-            await self.register(TOPIC, OTHER)  # known topics always pass
-            await self.poll("upNEW111111111", ip="198.51.100.8")
+    async def fill_the_registry(self):
+        """2,000 made-up topics from ten addresses, as many as each may have."""
+        for n in range(10):
+            for part in range(2):
+                size = (150, 50)[part]
+                await self.register(*(f"upJUNK{n:02}{part}{i:05}" for i in range(size)), ip=f"203.0.113.{n}")
 
-    async def test_a_full_registry_makes_room_only_from_topics_nobody_asked_for_in_a_day(self):
-        with patch.object(bot, "UP_TOPICS_MAX", 2):
-            await self.register(TOPIC, OTHER)
-            url = "/upNEW111111111/json?poll=1"
-            self.assertEqual((await self.client.get(url)).status, 429)
-            await self.stream(TOPIC, "none")
-            bot._up_topics[TOPIC] -= 3 * DAY   # connected: stays
-            bot._up_topics[OTHER] -= 2 * DAY
-            self.assertEqual((await self.client.get(url)).status, 200)
-        self.assertEqual(sorted(bot._up_topics), sorted([TOPIC, "upNEW111111111"]))
-        self.assertEqual(sorted(database.up_topics_load()), sorted(bot._up_topics))
+    async def test_a_new_phone_works_when_ten_addresses_filled_the_registry(self):
+        await self.fill_the_registry()
+        self.assertEqual(len(bot._up_topics), 2000)
+        stream = await self.stream(f"alerts,{TOPIC}", "none")
+        for topic in ("alerts", TOPIC):
+            self.assertEqual((await self.post(topic)).status, 200)
+            self.assertEqual((await stream.next())["topic"], topic)
+        self.assertEqual(len(bot._up_topics), 2000)
+        self.assertIn(TOPIC, bot._up_topics)  # so it also gets what is sent while it is offline
+        self.assertEqual({row[0] for row in database.up_topics_load()}, set(bot._up_topics))
+
+    async def test_a_phone_that_adds_an_app_over_a_limit_keeps_what_it_had(self):
+        for limit in ("UP_NEW_TOPICS_PER_IP_DAY", "UP_TOPICS_PER_IP", "UP_TOPICS_MAX"):
+            with patch.object(bot, limit, 1, create=True):
+                self.forget()
+                await self.register()
+                stream = await self.stream(f"alerts,{TOPIC},{OTHER}", "none")
+                self.assertEqual(list(bot._up_topics), [TOPIC], limit)
+                for topic in ("alerts", TOPIC, OTHER):  # the one over the limit too, while it is connected
+                    self.assertEqual((await self.post(topic)).status, 200)
+                    self.assertEqual((await stream.next())["topic"], topic)
+                stream.response.close()
+                with patch.object(bot, "STREAM_CHECK_SECONDS", 0.05):
+                    await self.until(lambda: not bot.listeners, seconds=8)
+                self.assertEqual((await self.post(OTHER)).status, 507)
+                self.assertEqual((await self.post(TOPIC)).status, 200)
+
+    async def test_what_one_address_holds_is_bounded_over_days(self):
+        with patch.object(bot, "UP_TOPICS_PER_IP", 3):
+            for day in range(3):
+                bot._up_new_by_ip.clear()
+                await self.register(*(f"upDAY{day}{i:08}" for i in range(3)), ip=f"2001:db8:1:{day}::1")
+            self.assertEqual(sorted(bot._up_topics), [f"upDAY0{i:08}" for i in range(3)])
+            await self.register(TOPIC, ip="2001:db8:2::1")  # another site
+            self.age(2, "upDAY000000001")
+            await self.register(OTHER, ip="2001:db8:1:9::1")  # its own forgotten topic makes room
+        self.assertEqual(sorted(bot._up_topics), sorted(["upDAY000000000", "upDAY000000002", TOPIC, OTHER]))
+
+    async def test_room_comes_from_whoever_holds_the_most_unused_first_connected_never(self):
+        junk = [f"upJUNK{i:08}" for i in range(6)]
+        with patch.object(bot, "UP_TOPICS_MAX", 8):
+            await self.register(*junk, ip="203.0.113.1")
+            await self.register(TOPIC, OTHER, ip="192.0.2.1")      # a quiet phone that is offline
+            await self.post(junk[0])                               # used
+            await self.stream(junk[1], "none", ip="203.0.113.1")   # connected
+            self.age(0.1, junk[0], TOPIC, OTHER)
+            self.age(0.05, junk[4])
+            await self.register("upNEW000000001", "upNEW000000002", ip="192.0.2.2")
+        self.assertEqual(sorted(bot._up_topics), sorted(junk[:2] + junk[3:4] + junk[5:] + [
+            TOPIC, OTHER, "upNEW000000001", "upNEW000000002"]))
+
+    async def test_nobody_makes_room_for_someone_who_holds_as_much(self):
+        with patch.object(bot, "UP_TOPICS_MAX", 4):
+            await self.register("upA00000000001", "upA00000000002", ip="203.0.113.1")
+            await self.register("upB00000000001", "upB00000000002", "upB00000000003", ip="203.0.113.2")
+            self.assertEqual(sum(topic.startswith("upA") for topic in bot._up_topics), 2)
+            self.age(2, "upA00000000001")  # not asked for in a day: may go
+            await self.register("upB00000000003", ip="203.0.113.2")
+        self.assertEqual(sorted(bot._up_topics), ["upA00000000002", "upB00000000001", "upB00000000002", "upB00000000003"])
+
+    async def test_a_topic_counts_for_the_address_its_phone_is_at_also_after_a_restart(self):
+        bot.load_up_topics()
+        await self.register(TOPIC, OTHER, ip="203.0.113.1")
+        await self.register(OTHER, ip="203.0.113.2")
+        for topic in (TOPIC, OTHER):
+            bot._up_topics[topic].saved = 0
+        bot.up_housekeeping()
+        await self.post(TOPIC)
+        owners = {topic: entry.owner for topic, entry in bot._up_topics.items()}
+        self.assertNotEqual(owners[TOPIC], owners[OTHER])
+        self.assertNotIn("203", owners[TOPIC])
+        self.forget()
+        bot._up_owner_key = b"other"
+        bot.load_up_topics()
+        self.assertEqual({topic: entry.owner for topic, entry in bot._up_topics.items()}, owners)
+        self.assertEqual((bot._up_topics[TOPIC].pushed, bot._up_topics[OTHER].pushed), (True, False))
+        self.assertEqual(bot._up_owner("203.0.113.1"), owners[TOPIC])
 
     async def test_a_phone_with_many_apps_can_register_them_in_one_request(self):
         await self.register(*(f"upAbCd1234{i:04}" for i in range(150)))
@@ -307,7 +406,8 @@ class TestDeltaChat(UpCase):
         await self.post(TOPIC, b"x" * 5000)
         text = await asyncio.to_thread(self.command, bot.stats_command)
         for line in ("Registered topics: 2 of 2000", "Open streams: 1\n", "Pushes in the last 24h: 1",
-                     ": 2 (no subscriber 1, expired 0, over a limit 0, too large or slow 1)"):
+                     ": 2 (no subscriber 1, expired 0, over a limit 0, too large or slow 1)",
+                     "left unregistered at a limit since the start 0h ago: 0"):
             self.assertIn(line, text)
         for secret in (TOPIC, OTHER, "upNOBODY111111", "203.0.113", "198.51.100"):
             self.assertNotIn(secret, text)

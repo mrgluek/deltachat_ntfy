@@ -143,12 +143,14 @@ def init_db():
             cursor.execute('CREATE INDEX IF NOT EXISTS idx_notifications_created_at ON notifications(created_at)')
             cursor.execute('CREATE INDEX IF NOT EXISTS idx_notifications_up ON notifications(created_at) WHERE up = 1')
 
-            # UnifiedPush topics a phone has subscribed to, and when one was last seen
+            # UnifiedPush topics a phone has subscribed to, when one was last seen, and a keyed hash of the
+            # address it came from (for fair limits, see bot._up_owner)
             cursor.execute('''
                 CREATE TABLE IF NOT EXISTS up_topics (
                     topic TEXT PRIMARY KEY,
                     created_at INTEGER,
-                    last_seen INTEGER
+                    last_seen INTEGER,
+                    owner TEXT
                 )
             ''')
 
@@ -590,8 +592,8 @@ def get_recent_notifications(topics: list[str], limit: int = 5) -> list[dict]:
 
 def get_messages_since_multi(topics: list[str], since: tuple, limit: int = HISTORY_MAX_ROWS) -> list[dict]:
     """Stored messages of all `topics` that `since` (see parse_since) asks for, oldest first: one
-    connection and one query however many topics. Above `limit` the oldest are left out, notifications
-    before UnifiedPush messages."""
+    connection and one query however many topics. Above `limit` the oldest are left out. Notifications
+    and UnifiedPush messages each have half of the limit, and what one kind does not use the other gets."""
     if not topics or since[0] == "none":
         return []
     where = f"topic IN ({','.join(['?'] * len(topics))})"
@@ -613,7 +615,8 @@ def get_messages_since_multi(topics: list[str], since: tuple, limit: int = HISTO
         try:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(f"SELECT {_SHOWN_COLUMNS} FROM notifications WHERE id IN (SELECT id FROM notifications "
-                                f"WHERE {where} ORDER BY up DESC, id DESC LIMIT ?) ORDER BY id", params).fetchall()
+                                f"WHERE {where} ORDER BY ROW_NUMBER() OVER (PARTITION BY up ORDER BY id DESC) LIMIT ?) "
+                                "ORDER BY id", params).fetchall()
             return [dict(r) for r in rows]
         finally:
             conn.close()
@@ -622,24 +625,25 @@ def get_messages_since(topic: str, since: str, limit: int = HISTORY_MAX_ROWS) ->
     """Get messages for a topic since a specific time or ID: the newest `limit` rows, oldest first."""
     return get_messages_since_multi([topic], parse_since(since), limit)
 
-def up_topics_load() -> dict[str, int]:
-    """The registered UnifiedPush topics and when each was last seen (once at start)."""
+def up_topics_load() -> list[tuple[str, int, str, bool]]:
+    """The registered UnifiedPush topics (once at start): (topic, last seen, owner, has stored pushes)."""
     with _lock:
         conn = _connect()
         try:
-            return dict(conn.execute("SELECT topic, last_seen FROM up_topics").fetchall())
+            return conn.execute("SELECT topic, last_seen, owner, EXISTS(SELECT 1 FROM notifications n "
+                                "WHERE n.topic = up_topics.topic AND n.up = 1) FROM up_topics").fetchall()
         finally:
             conn.close()
 
-def up_topics_save(seen: dict[str, int], forget=()):
-    """Stores when topics were last seen, adding new ones, and removes `forget`: one transaction."""
+def up_topics_save(seen: dict[str, tuple[int, str]], forget=()):
+    """Stores (last seen, owner) of topics, adding new ones, and removes `forget`: one transaction."""
     with _lock:
         conn = _connect()
         try:
             conn.executemany("DELETE FROM up_topics WHERE topic = ?", [(topic,) for topic in forget])
-            conn.executemany("INSERT INTO up_topics (topic, created_at, last_seen) VALUES (?, ?, ?) "
-                             "ON CONFLICT(topic) DO UPDATE SET last_seen = excluded.last_seen",
-                             [(topic, now, now) for topic, now in seen.items()])
+            conn.executemany("INSERT INTO up_topics (topic, created_at, last_seen, owner) VALUES (?, ?, ?, ?) "
+                             "ON CONFLICT(topic) DO UPDATE SET last_seen = excluded.last_seen, owner = excluded.owner",
+                             [(topic, now, now, owner) for topic, (now, owner) in seen.items()])
             conn.commit()
         finally:
             conn.close()

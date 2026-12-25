@@ -114,6 +114,7 @@ UP_RATE_PER_IP = _env_int("UP_RATE_PER_IP", 300)  # pushes per sending address p
 UP_TOPIC_RATE_MAX = _env_int("UP_TOPIC_RATE_MAX", 60)  # pushes per topic per minute
 UP_RATE_TOTAL = _env_int("UP_RATE_TOTAL", 1200)  # pushes per minute, all senders
 UP_TOPICS_MAX = _env_int("UP_TOPICS_MAX", 2000)  # registered topics
+UP_TOPICS_PER_IP = _env_int("UP_TOPICS_PER_IP", 200)  # registered topics one address holds at a time
 UP_NEW_TOPICS_PER_IP_DAY = _env_int("UP_NEW_TOPICS_PER_IP_DAY", 200)  # new topics per address per day
 UP_TOPIC_TTL_DAYS = max(1, _env_int("UP_TOPIC_TTL_DAYS", 30))  # a topic no phone has asked for since expires
 UP_HISTORY_PER_TOPIC = max(1, _env_int("UP_HISTORY_PER_TOPIC", 100))  # stored pushes per topic
@@ -206,6 +207,7 @@ SUBSCRIBE_TOPICS_MAX = _env_int("SUBSCRIBE_TOPICS_MAX", 150)  # topics in one su
 HISTORY_MAX_BYTES = 4 * 1024 * 1024
 HISTORY_UNSENT_PER_IP = 16 * 1024 * 1024
 HISTORY_UNSENT_TOTAL = 128 * 1024 * 1024
+HISTORY_SMALL_BYTES = 64 * 1024  # a response up to this size does not need room in the total
 HISTORY_SEND_TIMEOUT = 120
 _history_unsent = collections.Counter()  # address -> bytes; None: everybody. Event loop only.
 MAX_STREAMS_PER_IP = _env_int("MAX_STREAMS_PER_IP", 10)
@@ -472,6 +474,22 @@ def _hit(key, max_requests, window_seconds=RATE_LIMIT_WINDOW):
             while len(_rate_limits) > MAX_RATE_KEYS:
                 _rate_limits.popitem(last=False)
         return True
+
+
+def _hits(key, window_seconds=RATE_LIMIT_WINDOW) -> int:
+    """How many hits of `key` are in the window, without adding one."""
+    now = time.monotonic()
+    with _rate_limit_lock:
+        timestamps = _rate_limits.get(key, ())
+        while timestamps and now - timestamps[0] >= window_seconds:
+            timestamps.popleft()
+        return len(timestamps)
+
+
+def _fair_share(used, used_by_all, limit) -> bool:
+    """True if someone who has `used` of a shared `limit` may have more: up to a third of what is still
+    free. One alone gets a quarter of the limit, and ten together leave almost a quarter of it for others."""
+    return used_by_all < limit and used <= (limit - used_by_all) / 3
 
 
 def check_rate_limit(request, bucket="default", max_requests=60, window_seconds=60):
@@ -1213,12 +1231,34 @@ _LEGACY_UP_SHAPED = frozenset()  # such topics that already belong to a chat or 
 UP_CHAT_REFUSAL = ("❌ Topics of this form (`up` and 12 letters or digits) are for UnifiedPush. "
                    "Pick another topic name.")
 UP_SEEN_SAVE_SECONDS = 6 * 3600  # "last seen" is written to the database at most this often per topic
-UP_EVICT_AFTER = 86400  # when the registry is full, a topic nobody asked for in this time makes room
+UP_EVICT_AFTER = 86400  # a topic nobody asked for in this time makes room for a new one at a limit
 _up_lock = threading.Lock()
-_up_topics = {}  # registered topic -> last time a phone subscribed to it or was connected (unix)
-_up_saved = {}   # the same as stored in the database
-_up_new_by_ip = collections.OrderedDict()  # client address -> [day, topics registered]
+_up_topics = {}  # registered topic -> UpTopic
+_up_new_by_ip = collections.OrderedDict()  # owner -> (day, topics registered)
 UP_NEW_BY_IP_MAX = 10000
+_up_owner_key = secrets.token_bytes(16)  # replaced by the stored one at start
+
+
+class UpTopic:
+    __slots__ = ("seen", "owner", "pushed", "saved")
+
+    def __init__(self, seen, owner, pushed=False, saved=0):
+        self.seen = seen      # last time a phone subscribed to it or was connected (unix)
+        self.owner = owner    # whose it is for the limits: the address it was last asked for from
+        self.pushed = pushed  # has had a push, so an app really uses it
+        self.saved = saved    # `seen` as stored in the database
+
+
+def _up_source(ip):
+    """The address that the UnifiedPush limits count by. IPv6: the /48, since one site has many /64s."""
+    if ":" not in ip:
+        return ip
+    return str(ipaddress.ip_network(ip, strict=False).supernet(new_prefix=48))
+
+
+def _up_owner(ip):
+    """A keyed hash of the address, so that the database does not say where a phone was."""
+    return hmac.new(_up_owner_key, _up_source(ip).encode(), hashlib.sha256).hexdigest()[:16]
 
 
 def is_up_topic(topic) -> bool:
@@ -1235,13 +1275,13 @@ class DayCounter:
         self._lock = threading.Lock()
         self.since = time.time()
 
-    def add(self, name):
+    def add(self, name, count=1):
         hour = int(time.time() // 3600)
         with self._lock:
             if hour not in self._hours:
                 self._hours = {h: c for h, c in self._hours.items() if h > hour - 24}
                 self._hours[hour] = collections.Counter()
-            self._hours[hour][name] += 1
+            self._hours[hour][name] += count
 
     def totals(self):
         oldest = time.time() // 3600 - 24
@@ -1254,19 +1294,22 @@ up_counts = DayCounter()
 
 def load_up_topics():
     """At start: the registered topics, and the ones that only look like UnifiedPush topics."""
-    global _LEGACY_UP_SHAPED
+    global _LEGACY_UP_SHAPED, _up_owner_key
     if not UNIFIEDPUSH_ENABLED:
         return
     _LEGACY_UP_SHAPED = frozenset(t for t in database.up_shaped_subscribed_topics() if _UP_TOPIC_RE.fullmatch(t))
     if _LEGACY_UP_SHAPED:
         logger.warning("%d subscribed topic(s) look like UnifiedPush ones and stay ordinary topics",
                        len(_LEGACY_UP_SHAPED))
+    key = database.get_config("up_owner_key")
+    if not key:
+        key = secrets.token_hex(16)
+        database.set_config("up_owner_key", key)
+    _up_owner_key = bytes.fromhex(key)
     stored = database.up_topics_load()
     with _up_lock:
         _up_topics.clear()
-        _up_topics.update(stored)
-        _up_saved.clear()
-        _up_saved.update(stored)
+        _up_topics.update((topic, UpTopic(seen, owner, bool(pushed), seen)) for topic, seen, owner, pushed in stored)
     up_housekeeping()
 
 
@@ -1277,13 +1320,13 @@ def up_housekeeping():
         return
     now = int(time.time())
     with _up_lock:
-        for topic in _up_topics:
+        for topic, entry in _up_topics.items():
             if topic in listeners:
-                _up_topics[topic] = now
-        gone = [t for t, seen in _up_topics.items() if seen < now - 2 * UP_TOPIC_TTL_DAYS * 86400]
+                entry.seen = now
+        gone = [t for t, e in _up_topics.items() if e.seen < now - 2 * UP_TOPIC_TTL_DAYS * 86400]
         for topic in gone:
             del _up_topics[topic]
-        stale = {t: seen for t, seen in _up_topics.items() if seen - _up_saved.get(t, 0) >= UP_SEEN_SAVE_SECONDS}
+        stale = {t: (e.seen, e.owner) for t, e in _up_topics.items() if e.seen - e.saved >= UP_SEEN_SAVE_SECONDS}
     _save_up_topics(stale, gone)
 
 
@@ -1292,9 +1335,9 @@ def _save_up_topics(seen, forget):
         return
     database.up_topics_save(seen, forget)
     with _up_lock:
-        for topic in forget:
-            _up_saved.pop(topic, None)
-        _up_saved.update(seen)
+        for topic, (saved, _) in seen.items():
+            if topic in _up_topics:
+                _up_topics[topic].saved = saved
 
 
 def _touch_up_topics(topics):
@@ -1303,41 +1346,102 @@ def _touch_up_topics(topics):
     with _up_lock:
         for topic in topics:
             if topic in _up_topics:
-                _up_topics[topic] = now
+                _up_topics[topic].seen = now
 
 
-def _admit_up_topics(topics, ip):
-    """Registers the UnifiedPush topics a client subscribes to. Returns (new topics to store, topics
-    dropped to make room), or None when a limit is reached."""
+class _UpRoom:
+    """Picks registered topics to drop for new ones of `owner`, never one with an open stream.
+    Sorts the registry once per request, not per topic. Used under _up_lock."""
+
+    def __init__(self, held, owner, now):
+        self.held, self.owner = held, owner
+        self.spare = {}  # owner -> topics, the next to go last: never had a push, then longest not seen
+        for topic, entry in _up_topics.items():
+            if topic not in listeners:
+                self.spare.setdefault(entry.owner, []).append((entry.pushed, entry.seen, topic))
+        for topics in self.spare.values():
+            topics.sort(reverse=True)
+        self.heaviest = [(-held[name], name) for name in self.spare]
+        heapq.heapify(self.heaviest)
+        self.idle = sorted(((e.seen, t, e.owner) for t, e in _up_topics.items()
+                            if e.seen < now - UP_EVICT_AFTER and t not in listeners), reverse=True)
+        self.own_idle = [item for item in self.idle if item[2] == owner]
+
+    def _idle(self, items):
+        while items:
+            topic = items.pop()[1]
+            if topic in _up_topics:
+                return topic
+        return None
+
+    def own(self):
+        """For an owner at its limit: one of its own that nobody asked for in a day, or None."""
+        return self._idle(self.own_idle)
+
+    def any(self):
+        """For a full registry: one of the owner that holds the most, while that is more than `owner`
+        would then have; else one that nobody asked for in a day; else None."""
+        while self.heaviest:
+            count, name = self.heaviest[0]
+            if -count != self.held[name]:
+                heapq.heapreplace(self.heaviest, (-self.held[name], name))
+            elif not self.spare[name] or self.spare[name][-1][2] not in _up_topics:
+                if self.spare[name]:
+                    self.spare[name].pop()
+                else:
+                    heapq.heappop(self.heaviest)
+            else:
+                break
+        if self.heaviest and -self.heaviest[0][0] > self.held[self.owner] + 1:
+            return self.spare[self.heaviest[0][1]].pop()[2]
+        return self._idle(self.idle)
+
+
+def _admit_up_topics(topics, owner):
+    """Registers the UnifiedPush topics a client subscribes to, as many as the limits allow. Returns
+    (new topics to store, topics dropped to make room, number of topics left unregistered)."""
     now = int(time.time())
+    today = now // 86400
     with _up_lock:
-        new = [t for t in topics if t not in _up_topics]
-        dropped = []
-        if new:
-            day, used = _up_new_by_ip.get(ip, (0, 0))
-            if day != now // 86400:
-                used = 0
-            if used + len(new) > UP_NEW_TOPICS_PER_IP_DAY:
-                return None
-            for topic in topics:
-                if topic in _up_topics:
-                    _up_topics[topic] = now
-            excess = len(_up_topics) + len(new) - UP_TOPICS_MAX
-            if excess > 0:
-                idle = ((seen, t) for t, seen in _up_topics.items()
-                        if seen < now - UP_EVICT_AFTER and t not in listeners)
-                dropped = [t for _, t in heapq.nsmallest(excess, idle)]
-                if len(dropped) < excess:
-                    return None
-            _up_new_by_ip[ip] = (now // 86400, used + len(new))
-            _up_new_by_ip.move_to_end(ip)
+        new, moved = [], []
+        for topic in topics:
+            entry = _up_topics.get(topic)
+            if entry is None:
+                new.append(topic)
+                continue
+            entry.seen = now
+            if entry.owner != owner:
+                moved.append(entry)
+        if not new and not moved:
+            return {}, [], 0
+        held = collections.Counter(entry.owner for entry in _up_topics.values())
+        for entry in moved:  # the phone is at another address now
+            if held[owner] < UP_TOPICS_PER_IP:
+                held[entry.owner] -= 1
+                held[owner] += 1
+                entry.owner = owner
+        day, used = _up_new_by_ip.get(owner, (today, 0))
+        if day != today:
+            used = 0
+        stored, dropped, room = {}, [], None
+        for topic in new[:max(0, UP_NEW_TOPICS_PER_IP_DAY - used)]:
+            own_limit = held[owner] >= UP_TOPICS_PER_IP
+            if own_limit or len(_up_topics) >= UP_TOPICS_MAX:
+                room = room or _UpRoom(held, owner, now)
+                victim = room.own() if own_limit else room.any()
+                if victim is None:
+                    break
+                held[_up_topics.pop(victim).owner] -= 1
+                dropped.append(victim)
+            _up_topics[topic] = UpTopic(now, owner)
+            held[owner] += 1
+            stored[topic] = (now, owner)
+        if stored:
+            _up_new_by_ip[owner] = (today, used + len(stored))
+            _up_new_by_ip.move_to_end(owner)
             if len(_up_new_by_ip) > UP_NEW_BY_IP_MAX:
                 _up_new_by_ip.popitem(last=False)
-        for topic in dropped:
-            del _up_topics[topic]
-        for topic in topics:
-            _up_topics[topic] = now
-    return dict.fromkeys(new, now), dropped
+    return stored, dropped, len(new) - len(stored)
 
 
 def _has_up_token(request) -> bool:
@@ -1355,21 +1459,7 @@ def _has_up_token(request) -> bool:
     return _same_secret(password, UP_TOKEN)
 
 
-def _up_refusal(topic, ip):
-    """Why a push cannot be taken, as a response, or None. In memory only, before the body is read."""
-    seen = _up_topics.get(topic)
-    if not _hit(f"up-ip:{ip}", UP_RATE_PER_IP):
-        reason, status, text = "limited", 429, "Push rate limit exceeded"
-    elif seen is None:
-        # Not a 4xx: some app servers delete the subscription then, and the phone may just not have connected yet
-        reason, status, text = "unknown", 507, "No phone has subscribed to this UnifiedPush topic"
-    elif seen < time.time() - UP_TOPIC_TTL_DAYS * 86400 and topic not in listeners:
-        reason, status, text = "expired", 410, "UnifiedPush topic expired: no subscriber for too long"
-    # The total is charged last, so that pushes to nowhere cannot use it up
-    elif not _hit(f"up-topic:{topic}", UP_TOPIC_RATE_MAX) or not _hit("up-all", UP_RATE_TOTAL):
-        reason, status, text = "limited", 429, "Push rate limit exceeded"
-    else:
-        return None
+def _refuse_push(reason, status, text):
     up_counts.add(reason)
     log_throttled(logging.INFO, f"up-{reason}", "UnifiedPush message refused (%s): %s", status, text)
     return web.Response(status=status, text=text, headers={"Retry-After": "60"} if status == 429 else None)
@@ -1377,18 +1467,33 @@ def _up_refusal(topic, ip):
 
 async def handle_up_post(request, topic, ip):
     """A push from an app server (POST or PUT, any content type, no token: the server has none). The
-    body goes to the phone unchanged; nothing is sent to Delta Chat. Costs one database transaction."""
-    refusal = _up_refusal(topic, ip)
-    if refusal is not None:
-        return refusal
+    body goes to the phone unchanged; nothing is sent to Delta Chat. Costs one database transaction,
+    and a refused one none."""
+    source = _up_source(ip)
+    if not _hit(f"up-ip:{source}", UP_RATE_PER_IP):
+        return _refuse_push("limited", 429, "Push rate limit exceeded")
+    entry = _up_topics.get(topic)
+    if topic not in listeners:  # a phone that is connected gets its pushes, whatever the registry says
+        if entry is None:
+            # Not a 4xx: some app servers delete the subscription then, and the phone may just not have connected yet
+            return _refuse_push("unknown", 507, "No phone has subscribed to this UnifiedPush topic")
+        if entry.seen < time.time() - UP_TOPIC_TTL_DAYS * 86400:
+            return _refuse_push("expired", 410, "UnifiedPush topic expired: no subscriber for too long")
     try:
         raw = await asyncio.wait_for(read_body(request, UP_MAX_BYTES), BODY_READ_TIMEOUT)
     except BodyTooLarge:
-        up_counts.add("body")
-        return web.Response(status=413, text=f"A push can have at most {UP_MAX_BYTES} bytes")
+        return _refuse_push("body", 413, f"A push can have at most {UP_MAX_BYTES} bytes")
     except asyncio.TimeoutError:
-        up_counts.add("body")
-        return web.Response(status=408, text="Request body too slow")
+        return _refuse_push("body", 408, "Request body too slow")
+    # The shared limits are charged only for a push that is otherwise accepted, and in shares: a few
+    # busy senders cannot use up what the others need. No await in between, so nothing is counted twice.
+    if (not _fair_share(_hits(f"up-sent:{source}"), _hits("up-all"), UP_RATE_TOTAL)
+            or not _hit(f"up-topic:{topic}", UP_TOPIC_RATE_MAX)):
+        return _refuse_push("limited", 429, "Push rate limit exceeded")
+    _hit(f"up-sent:{source}", UP_RATE_TOTAL)
+    _hit("up-all", UP_RATE_TOTAL)
+    if entry is not None:
+        entry.pushed = True
     encoding = None
     try:
         message = raw.decode("utf-8") or "triggered"
@@ -1407,14 +1512,16 @@ def up_status():
     # The database forgets pushes above its caps, the counter those before the last start
     pushes = max(counts["accepted"], database.get_pushes_last_24h())
     hours = int((time.time() - up_counts.since) // 3600)
+    period = "in the last 24h" if hours >= 24 else f"since the start {hours}h ago"
     refused = {name: counts[name] for name in ("unknown", "expired", "limited", "body")}
     return (f"📲 **UnifiedPush**\n"
             f"Registered topics: {len(_up_topics)} of {UP_TOPICS_MAX}\n"
             f"Open streams: {len(streams)}\n"
             f"Pushes in the last 24h: {pushes}\n"
-            f"Refused{' in the last 24h' if hours >= 24 else f' since the start {hours}h ago'}: {sum(refused.values())} "
+            f"Refused {period}: {sum(refused.values())} "
             f"(no subscriber {refused['unknown']}, expired {refused['expired']}, over a limit {refused['limited']}, "
-            f"too large or slow {refused['body']})")
+            f"too large or slow {refused['body']})\n"
+            f"Topics left unregistered at a limit {period}: {counts['unregistered']}")
 
 
 async def handle_ntfy_post(request):
@@ -2571,18 +2678,25 @@ async def handle_topic_auth(request):
 
 def _history_chunks(topics, since):
     """(highest row id, JSON lines in pieces of about 32 KB) of the stored messages that `since` asks
-    for, oldest first. Runs in a worker thread. Above HISTORY_MAX_BYTES the oldest are left out."""
+    for, oldest first. Runs in a worker thread. Above HISTORY_MAX_BYTES the oldest are left out, with the
+    same shares for notifications and UnifiedPush messages as in get_messages_since_multi."""
     rows = database.get_messages_since_multi(topics, since)
-    lines, size = [], 0
+    depth, lines = collections.Counter(), []
     for row in reversed(rows):
         line = json.dumps(message_payload(row["id"], row["created_at"], row["topic"], row["message"], row["title"],
                                           row["priority"], encoding=row["encoding"])).encode("utf-8") + b"\n"
-        size += len(line)
-        if size > HISTORY_MAX_BYTES:
-            break
-        lines.append(line)
+        depth[row["up"]] += len(line)
+        lines.append((depth[row["up"]], row["id"], line))
+    if sum(depth.values()) > HISTORY_MAX_BYTES:
+        size, fitting = 0, []
+        for item in sorted(lines):
+            size += len(item[2])
+            if size > HISTORY_MAX_BYTES:
+                break
+            fitting.append(item)
+        lines = sorted(fitting, key=lambda item: item[1], reverse=True)
     chunks, chunk = collections.deque(), bytearray()
-    for line in reversed(lines):
+    for _, _, line in reversed(lines):
         chunk += line
         if len(chunk) >= 32768:
             chunks.append(bytes(chunk))
@@ -2640,18 +2754,21 @@ async def handle_ntfy_json(request):
                 listeners.setdefault(topic, []).append(stream)
         # Pushes are accepted from here on, so the stream has to be listening already
         if up_topics:
-            admitted = _admit_up_topics(up_topics, ip)
-            if admitted is None:
-                log_throttled(logging.WARNING, "up-registry", "UnifiedPush registration refused: limit reached")
-                return web.Response(status=429, text="Too many UnifiedPush topics", headers={"Retry-After": "300"})
-            if any(admitted):
-                await loop.run_in_executor(None, _save_up_topics, *admitted)
+            stored, dropped, unregistered = _admit_up_topics(up_topics, _up_owner(ip))
+            if unregistered:
+                # Never a refusal: the same connection carries ordinary topics and registered ones, and the
+                # others get their pushes too while the phone is connected. The app asks again every hour.
+                up_counts.add("unregistered", unregistered)
+                log_throttled(logging.WARNING, "up-registry", "UnifiedPush topics left unregistered: limit reached")
+            if stored or dropped:
+                await loop.run_in_executor(None, _save_up_topics, stored, dropped)
         sent_rowid, history = 0, collections.deque()
         if since[0] != "none":
             sent_rowid, history = await loop.run_in_executor(None, _history_chunks, topics, since)
             size = sum(map(len, history))
-            if size and (_history_unsent[ip] + size > HISTORY_UNSENT_PER_IP
-                         or _history_unsent[None] + size > HISTORY_UNSENT_TOTAL):
+            mine = _history_unsent[ip] + size
+            if size and (mine > HISTORY_UNSENT_PER_IP or size > HISTORY_SMALL_BYTES
+                         and not _fair_share(mine, _history_unsent[None], HISTORY_UNSENT_TOTAL)):
                 return web.Response(status=503, text="Too much history is being sent", headers={"Retry-After": "30"})
             unsent = size
             _count_unsent(ip, size)

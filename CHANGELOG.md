@@ -21,7 +21,7 @@ The bot can be the push server of the ntfy Android app (UnifiedPush, off by defa
 - An old live id (`ntfy-<milliseconds>`) in `since` means that time (before: everything).
 - `keepalive` lines come every 45 seconds instead of 15 (`STREAM_KEEPALIVE_SECONDS`), so that they wake a phone less often. A client with a read timeout below 45 seconds needs a longer one or the setting.
 - One request can name several topics: `/a,b,c/json` (up to 150). `topic` in `open` and `keepalive` repeats the request, in a message it is the topic of the message.
-- A history response is limited to 4 MB, the newest messages (before: 1,000 messages only; this limit stays, for all topics of a request together). 503 with `Retry-After: 30` if too much history is waiting to be read.
+- A history response is limited to 4 MB, the newest messages (before: 1,000 messages only; this limit stays, for all topics of a request together; if some are push topics, each kind has half of both limits and what the other leaves). 503 with `Retry-After: 30` if too much history is waiting to be read.
 - A refusal always comes as a status code before the response starts. `Content-Type` has `; charset=utf-8`, and there is an `X-Accel-Buffering: no` header.
 - A message sent from Delta Chat has `priority` 3 in the live stream, as it had in the history.
 - `GET /<topic>/auth` answers `{"success":true}` (was 404); the ntfy app asks it when a topic is added by hand and a user is set for the server.
@@ -34,13 +34,16 @@ The bot can be the push server of the ntfy Android app (UnifiedPush, off by defa
 
 ### Added
 - UnifiedPush: discovery (`GET /<topic>?up=1`), pushes with `POST` or `PUT` (binary bodies included, unchanged, up to 4,096 bytes), stored up to 24 hours for phones that are offline. Only topics that a phone has subscribed to accept pushes. They are not sent to Delta Chat, not counted in the statistics, and need no `AUTH_TOKEN`; `UP_TOKEN` optionally limits who can receive.
-- Limits: pushes per sending address, per topic and in total; registered topics in total and new ones per address and day; stored pushes per topic and in total; bytes waiting for a stream and of history being sent.
-- `/stats` shows the admin, in a private chat only, the number of registered push topics, open streams with push topics, pushes in the last 24 hours and refused ones. Counts only.
+- Limits: pushes per sending address, per topic and in total; registered topics in total, per address and new per day; stored pushes per topic and in total; bytes waiting for a stream and of history being sent.
+- The limits share fairly, since anyone can use the bot. A full registry takes room from the address that holds the most, never from a connected phone. A sender gets at most a third of what is left of the total push rate, which counts accepted pushes only. A topic over a limit is left unregistered and still gets pushes while its phone is connected; the request with its other topics is served.
+- The database stores a keyed hash of the address each push topic was last requested from, not the address.
+- `/stats` shows the admin, in a private chat only, the number of registered push topics, open streams with push topics, pushes in the last 24 hours, refused ones and topics left unregistered. Counts only.
 
 ### Load
 What runs how often, and over how many items:
 - Push: per request, checks in memory, then one database connection with one transaction, one JSON line for all streams of the topic, no RPC and nothing in the send queue. A refused push does not touch the database. At most 1,200 a minute.
 - Opening a stream or a poll (the ntfy app polls every subscription once an hour): one database connection and one query for all its topics, up to 150; one more connection only when a push topic is new.
+- Registering new push topics while the registry is full: one pass over its 2,000 entries per request in memory (about 0.4 ms for 150 new topics), in the same transaction. At most 200 new topics per address and day.
 - Idle stream: a check in memory every 5 seconds and a line every 45 seconds; no database, no RPC. Up to 500 streams.
 - Every 100th stored message: one more count (by index), and a deletion when more than 5,000 pushes are stored (about 6 ms).
 - Hourly, in the existing clean-up thread: one transaction that saves when connected topics were last seen (up to 2,000 rows) and removes expired ones. No new timer.
@@ -56,7 +59,7 @@ What runs how often, and over how many items:
 | the same: CPU ms | 131-139 | 1.9-3.8 |
 | Push of 4,096 bytes, 2,000 registered topics, 5,000 stored pushes: database connections, RPC, CPU ms | - | 1, 0, 1.5-2.7 |
 
-- `tests/test_load_gate.py` has nine new tests for these bounds (500 streams, 150 topics in one, 2,000 registered topics, 20,000 stored messages). They fail on 1.9.0.
+- `tests/test_load_gate.py` has ten new tests for these bounds (500 streams, 150 topics in one, 2,000 registered topics, 20,000 stored messages). They fail on 1.9.0.
 
 ## [1.9.0] - 2026-12-25
 

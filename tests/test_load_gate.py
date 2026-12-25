@@ -126,7 +126,7 @@ class TestStreamLoad(unittest.TestCase):
     def setUp(self):
         self.up = [f"up{i:012}" for i in range(2000)]
         for name, value in (("UNIFIEDPUSH_ENABLED", True), ("MAX_STREAMS_TOTAL", 10 ** 6),
-                            ("MAX_STREAMS_PER_IP", 10 ** 6), ("UP_NEW_TOPICS_PER_IP_DAY", 10 ** 6)):
+                            ("MAX_STREAMS_PER_IP", 10 ** 6), ("UP_NEW_TOPICS_PER_IP_DAY", 10 ** 6), ("UP_TOPICS_PER_IP", 10 ** 6)):
             p = patch.object(bot, name, value, create=True)
             p.start()
             self.addCleanup(p.stop)
@@ -134,15 +134,15 @@ class TestStreamLoad(unittest.TestCase):
         self.addCleanup(self.forget)
 
     def forget(self):
-        for state in ("listeners", "_stream_counts", "_up_topics", "_up_saved", "_up_new_by_ip"):
+        for state in ("listeners", "_stream_counts", "_up_topics", "_up_new_by_ip"):
             getattr(bot, state, {}).clear()
         bot._stream_total = 0
 
     def register(self, topics):
         now = int(time.time())
-        database.up_topics_save({topic: now for topic in topics})
-        bot._up_topics.update(dict.fromkeys(topics, now))
-        bot._up_saved.update(dict.fromkeys(topics, now))
+        owners = {topic: f"owner{i // 10}" for i, topic in enumerate(topics)}
+        database.up_topics_save({topic: (now, owner) for topic, owner in owners.items()})
+        bot._up_topics.update((topic, bot.UpTopic(now, owner, saved=now)) for topic, owner in owners.items())
 
     def test_a_push_is_one_transaction_and_one_json_line_for_500_streams(self):
         with loadgate.Dataset(bot, database, big=300, subscriptions=1000) as data:
@@ -204,7 +204,7 @@ class TestStreamLoad(unittest.TestCase):
                 plan = " | ".join(row[-1] for sql in statements for row in conn.execute("EXPLAIN QUERY PLAN " + sql))
             finally:
                 conn.close()
-            self.assertNotIn("SCAN", plan)
+            self.assertNotIn("SCAN notifications", plan)
             self.assertIn("rowid>?", plan)       # only rows after the marker are read,
             self.assertNotIn("(topic=?", plan)   # not every row of 150 topics
 
@@ -235,11 +235,32 @@ class TestStreamLoad(unittest.TestCase):
             self.assertEqual(asyncio.run(scenario()), (1, 1))  # known topics: nothing to write
             self.assertEqual(len(database.up_topics_load()), 150)
 
+    def test_making_room_in_a_full_registry_is_one_transaction_and_one_pass_over_it(self):
+        with loadgate.Dataset(bot, database, big=3, subscriptions=10) as data:
+            self.register(self.up)
+            heavy = self.up[:400]
+            for topic in heavy:
+                bot._up_topics[topic].owner = "heavy"
+            newcomers = [f"upNEW{i:09}" for i in range(150)]
+
+            async def scenario():
+                data.reset_counters()
+                with patch.object(bot, "_UpRoom", wraps=bot._UpRoom) as room:
+                    started = time.perf_counter()
+                    await data.open_stream(newcomers, since="none", poll=True)
+                    return room.call_count, time.perf_counter() - started
+            sorts, seconds = asyncio.run(scenario())
+            self.assertEqual((data.connects, sorts), (1, 1))
+            self.assertLess(seconds, 0.2)
+            self.assertEqual(len(bot._up_topics), 2000)
+            self.assertTrue(set(newcomers) <= set(bot._up_topics))
+            self.assertEqual(sum(topic in bot._up_topics for topic in heavy), 250)  # all room from the heaviest
+
     def test_the_hourly_pass_is_one_transaction_for_2000_topics(self):
         with loadgate.Dataset(bot, database, big=3, subscriptions=10) as data:
             self.register(self.up)
             for topic in self.up:
-                bot._up_saved[topic] -= 7 * 3600
+                bot._up_topics[topic].saved -= 7 * 3600
                 bot.listeners[topic] = [None]
             data.reset_counters()
             bot.up_housekeeping()

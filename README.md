@@ -58,7 +58,7 @@ curl -s "https://ntfy.gluek.info/mytopic,other/json?since=m1042t1766620800"
 
 - A message has the same `id` in the live stream, in the history and in the reply to the POST: `m<number>t<unix time>`. Treat it as text. Plain numbers and `ntfy-<milliseconds>` (the ids before 1.9.1) still work in `since`.
 - `since=none` sends no history, `since=all` all that is stored. Without `since` a stream sends no history and `poll=1` sends all.
-- After a reconnect with the last `id`, everything newer on any of the topics is sent, each message once. One response has at most 1,000 messages and 4 MB, the newest ones.
+- After a reconnect with the last `id`, everything newer on any of the topics is sent, each message once. One response has at most 1,000 messages and 4 MB, the newest ones. If a request names ordinary topics and UnifiedPush ones, each kind has half of that, and what one does not use the other gets.
 - An idle stream gets a `keepalive` line every 45 seconds.
 
 The ntfy Android app can use the bot as its server for ordinary topics. Priority, title and text come through; tags and the click link are in the live stream only, not in the history.
@@ -78,6 +78,7 @@ How it works:
 - Pushes need no `AUTH_TOKEN`, because app servers cannot send one. Anyone who knows the address of a push topic can push to it. To let only your own phones use the bot, set `UP_TOKEN` and enter it in the ntfy app as the password of a user for this server (any user name).
 - Pushes are kept for up to 24 hours, at most 100 per topic and 5,000 in total, for phones that are offline. They are stored in the bot's database as they arrive: Web Push messages are encrypted for the app, other kinds may not be.
 - Answers to app servers: `200` accepted, `507` no phone has subscribed to this topic (yet), `410` no phone has asked for it for 30 days (the app server should drop the subscription), `429` over a limit, `413` too large.
+- The bot is open to everyone, so it shares what it has. At most 2,000 topics are registered. When it is full, a new phone gets the place of topics from the address that holds the most: first those that never had a push, then those not seen for longest, never one whose phone is connected. A topic that cannot be registered does not disturb the others on the connection. It gets its pushes while the phone is connected, but not while it is offline, and the app tries again with its hourly check.
 - `up` topics of this exact form cannot be used in chats (`/sub`, `/send`, `/newchannel`) and have no web page. One that a chat or channel used before UnifiedPush was switched on stays an ordinary topic. Names such as `uptime` or `updates` are not affected, but an ordinary topic of exactly this form (`updatesforbots`) that only HTTP clients use becomes a push topic.
 - Not supported: WebSocket, a Matrix push gateway (Matrix apps use the public one), iOS.
 
@@ -213,9 +214,10 @@ Docker Compose passes every setting in this README to the container (`docker-com
 | `UP_TOKEN` | When set, subscribing to push topics needs it: `Authorization: Bearer`, `X-Auth-Token`, `?auth=` or the password of Basic auth. Pushing never does | *(empty: open to everyone)* |
 | `UP_RATE_PER_IP` | Pushes per sending address per minute, separate from `RATE_LIMIT_MAX` | `300` |
 | `UP_TOPIC_RATE_MAX` | Pushes per topic per minute | `60` |
-| `UP_RATE_TOTAL` | Pushes to registered topics per minute, all senders together | `1200` |
-| `UP_TOPICS_MAX` | Registered push topics. When it is full, topics that no phone has asked for in a day make room; if there are none, new ones get 429 | `2000` |
-| `UP_NEW_TOPICS_PER_IP_DAY` | New push topics per client address per day (more: 429) | `200` |
+| `UP_RATE_TOTAL` | Accepted pushes per minute, all senders together. One sender gets at most a third of what is still free, so a few busy ones cannot use it up | `1200` |
+| `UP_TOPICS_MAX` | Registered push topics. When it is full, the address that holds the most makes room (see "UnifiedPush") | `2000` |
+| `UP_TOPICS_PER_IP` | Registered push topics one client address holds at a time; at the limit only its own topics that no phone has asked for in a day make room | `200` |
+| `UP_NEW_TOPICS_PER_IP_DAY` | New push topics per client address per day | `200` |
 | `UP_TOPIC_TTL_DAYS` | A push topic expires when no phone has asked for it this long: pushes get 410, after twice the time 507 | `30` |
 | `UP_HISTORY_PER_TOPIC` | Stored pushes per topic (none is kept longer than 24 hours) | `100` |
 | `UP_HISTORY_MAX_ROWS` | Stored pushes in total; the topics with the most lose their oldest first | `5000` |
@@ -244,7 +246,7 @@ Docker Compose passes every setting in this README to the container (`docker-com
 | `NEWCHANNEL_RATE_GLOBAL` | New channels per minute, all users together | `10` |
 | `COMMAND_RATE_MAX` | Commands per Delta Chat user per minute; above it the bot stays silent. Replies that publish or subscribe (quote replies, topic links) have their own limit of 20 a minute | `10` |
 
-IPv6 clients share a /64 bucket. Rate-limit memory is capped at 50,000 keys. Web views allow 120 requests/minute and JSON endpoints allow 60 connection attempts/minute per IP; `poll=1` uses no open-stream slot. Each stream buffers at most 100 events and 512 KB; a full queue sends a close event, and a write taking over 10 seconds ends the stream. History waiting to be sent is limited to 16 MB per IP and 128 MB in total (more: 503 with `Retry-After: 30`) and has 2 minutes to be read.
+IPv6 clients share a /64 bucket, and a /48 for the `UP_...` limits. Rate-limit memory is capped at 50,000 keys. Web views allow 120 requests/minute and JSON endpoints allow 60 connection attempts/minute per IP; `poll=1` uses no open-stream slot. Each stream buffers at most 100 events and 512 KB; a full queue sends a close event, and a write taking over 10 seconds ends the stream. History waiting to be sent is limited to 16 MB per IP and 128 MB in total, of which one IP gets at most a third of what is free (more: 503 with `Retry-After: 30`; responses up to 64 KB do not need room in the total) and has 2 minutes to be read.
 
 Outbox jobs also have class caps: 100 urgent, 100 replies, 250 normal and 100 low; one chat can have 10 replies waiting. A publisher with nothing waiting can still add up to 5 normal or low jobs when the backlog or that class is full (at most 100 jobs above the caps). Anonymous priority 4–5 notifications above five per topic per minute are delivered at normal queue priority while retaining their displayed priority; a valid `AUTH_TOKEN` exempts publishers from demotion. Temporary attachments share a 200 MB disk budget and are removed after their last send, including failed sends. Overloaded publications return 503 with `Retry-After: 60`; open-stream limits return 429 with `Retry-After: 30`.
 

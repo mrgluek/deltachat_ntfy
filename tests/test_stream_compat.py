@@ -171,12 +171,36 @@ class TestNothingIsLost(HttpCase):
         rows = [int(re.match(r"m(\d+)t", (await stream.next())["id"])[1]) for _ in range(80)]
         self.assertEqual(rows, sorted(rows))
 
-    async def test_pushes_are_not_crowded_out_of_a_long_history(self):
-        database.add_notification("upAAAABBBBCCCC", "", "push", 0, up=True)
-        for i in range(5):
-            database.add_notification("news", "", str(i), 3)
-        rows = database.get_messages_since_multi(["news", "upAAAABBBBCCCC"], ("all",), limit=3)
-        self.assertEqual([row["message"] for row in rows], ["push", "3", "4"])
+    async def test_an_alert_is_not_crowded_out_by_pushes(self):
+        topics = [f"upAAAABBBB{i:04}" for i in range(12)]
+        last = database.message_id(*database.add_notification("alerts", "", "seen", 3))
+        database.add_notification("alerts", "", "DISK FULL", 3)
+        for i in range(1100):
+            database.add_notification(topics[i % 12], "", f"push {i}", 0, up=True)
+        got = await self.poll(",".join(["alerts"] + topics), last)
+        self.assertEqual(got[0]["message"], "DISK FULL")
+        self.assertEqual([m["message"] for m in got[1:]], [f"push {i}" for i in range(101, 1100)])
+
+    def test_each_kind_has_half_of_the_limit_and_gets_what_the_other_leaves(self):
+        for i in range(20):
+            database.add_notification("news", "", f"n{i}", 3)
+            database.add_notification("upAAAABBBBCCCC", "", f"p{i}", 0, up=True)
+
+        def newest(limit, *topics):
+            rows = database.get_messages_since_multi(list(topics), ("all",), limit=limit)
+            self.assertEqual([row["id"] for row in rows], sorted(row["id"] for row in rows))
+            return [sorted(row["message"] for row in rows if row["up"] == up) for up in (0, 1)]
+        self.assertEqual(newest(6, "news", "upAAAABBBBCCCC"), [["n17", "n18", "n19"], ["p17", "p18", "p19"]])
+        self.assertEqual([len(kind) for kind in newest(30, "news")], [20, 0])
+        self.assertEqual([len(kind) for kind in newest(5, "upAAAABBBBCCCC")], [0, 5])
+
+    async def test_an_alert_is_not_crowded_out_of_the_bytes_either(self):
+        database.add_notification("alerts", "", "DISK FULL", 3)
+        for i in range(10):
+            database.add_notification("upAAAABBBBCCCC", "", f"{i}" + "x" * 1000, 0, up=True)
+        with patch.object(bot, "HISTORY_MAX_BYTES", 4000):
+            got = await self.poll("alerts,upAAAABBBBCCCC", "all")
+        self.assertEqual([m["message"][0] for m in got], ["D", "7", "8", "9"])
 
 
 class TestLines(HttpCase):
@@ -219,10 +243,20 @@ class TestBounds(HttpCase):
         with patch.object(bot, "HISTORY_UNSENT_PER_IP", 500):
             response = await self.client.get("/news/json", params={"since": "all"})
         self.assertEqual((response.status, bot.listeners, bot._stream_total), (503, {}, 0))
-        with patch.object(bot, "HISTORY_UNSENT_TOTAL", 500):
+        with patch.object(bot, "HISTORY_UNSENT_TOTAL", 500), patch.object(bot, "HISTORY_SMALL_BYTES", 100):
             self.assertEqual((await self.client.get("/news/json?poll=1")).status, 503)
-        await self.poll("news")
+        with patch.object(bot, "HISTORY_UNSENT_TOTAL", 500):  # a small response does not need room in the total
+            await self.poll("news")
         self.assertEqual(dict(bot._history_unsent), {})
+
+
+    async def test_eight_slow_readers_leave_room_for_others(self):
+        megabyte = 2 ** 20
+        for i in range(8):
+            while bot._fair_share(bot._history_unsent[f"slow{i}"] + 4 * megabyte, bot._history_unsent[None],
+                                  bot.HISTORY_UNSENT_TOTAL):
+                bot._count_unsent(f"slow{i}", 4 * megabyte)
+        self.assertTrue(bot._fair_share(4 * megabyte, bot._history_unsent[None], bot.HISTORY_UNSENT_TOTAL))
 
 
 class TestMigration(unittest.TestCase):

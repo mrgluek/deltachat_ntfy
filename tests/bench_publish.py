@@ -107,10 +107,11 @@ async def run_pushes():
     if not hasattr(bot, "handle_up_post"):
         return
     bot.UNIFIEDPUSH_ENABLED, bot.UP_TOPIC_RATE_MAX, bot.UP_RATE_TOTAL = True, 10 ** 9, 10 ** 9
+    bot.UP_RATE_PER_IP = 10 ** 9
     with loadgate.Dataset(bot, database, big=300, subscriptions=1000) as data:
         topics = [f"up{i:012}" for i in range(2000)]
         now = int(time.time())
-        bot._up_topics.update(dict.fromkeys(topics, now))
+        bot._up_topics.update((topic, bot.UpTopic(now, f"owner{i % 200}", saved=now)) for i, topic in enumerate(topics))
         data.fill_history(topics, 5000, up=True)
         rows = []
         for i in range(200):
