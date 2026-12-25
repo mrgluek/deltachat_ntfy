@@ -56,7 +56,7 @@ curl -s "https://ntfy.gluek.info/mytopic,other/json"
 curl -s "https://ntfy.gluek.info/mytopic,other/json?since=m1042t1766620800"
 ```
 
-- A message has the same `id` in the live stream, in the history and in the reply to the POST: `m<number>t<unix time>`. Treat it as text. Plain numbers and `ntfy-<milliseconds>` (the ids before 1.9.1) still work in `since`.
+- A message has the same `id` in the live stream, in the history and in the reply to the POST: `m<number>t<unix time>`, or `t<unix time>x<random>` for a message that is not stored. Treat it as text. Plain numbers and `ntfy-<milliseconds>` (the ids before 1.9.1) still work in `since`.
 - `since=none` sends no history, `since=all` all that is stored. Without `since` a stream sends no history and `poll=1` sends all.
 - After a reconnect with the last `id`, everything newer on any of the topics is sent, each message once. One response has at most 1,000 messages and 4 MB, the newest ones. If a request names ordinary topics and UnifiedPush ones, each kind has half of that, and what one does not use the other gets.
 - An idle stream gets a `keepalive` line every 45 seconds.

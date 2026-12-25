@@ -190,24 +190,30 @@ class TestStreamLoad(unittest.TestCase):
             self.assertEqual(len(catch_up), 1 + sum(1 for i in range(19000, 20000) if i % 400 < 150))
             self.assertEqual(len(everything), 1 + database.HISTORY_MAX_ROWS)
 
-    def test_a_catch_up_does_not_scan_the_history(self):
-        with loadgate.Dataset(bot, database, big=3, subscriptions=10):
-            statements, real = [], database._connect
+    def steps(self, topics, since):
+        """(rows, thousands of SQLite instructions) of one catch-up."""
+        ticks, real = [], database._connect
 
-            def tracing():
-                conn = real()
-                conn.set_trace_callback(statements.append)
-                return conn
-            with patch.object(database, "_connect", tracing):
-                database.get_messages_since_multi([f"t{i}" for i in range(150)], ("after", 19000, 1700000000))
+        def counting():
             conn = real()
-            try:
-                plan = " | ".join(row[-1] for sql in statements for row in conn.execute("EXPLAIN QUERY PLAN " + sql))
-            finally:
-                conn.close()
-            self.assertNotIn("SCAN notifications", plan)
-            self.assertIn("rowid>?", plan)       # only rows after the marker are read,
-            self.assertNotIn("(topic=?", plan)   # not every row of 150 topics
+            conn.set_progress_handler(lambda: ticks.append(1), 1000)
+            return conn
+        with patch.object(database, "_connect", counting):
+            rows = database.get_messages_since_multi(topics, since)
+        return len(rows), len(ticks)
+
+    def test_a_catch_up_costs_what_was_asked_for_not_what_is_stored(self):
+        with loadgate.Dataset(bot, database, big=3, subscriptions=10) as data:
+            now = int(time.time())
+            data.fill_history([f"t{i}" for i in range(400)], 20000)
+            data.fill_history(self.up[:400], 5000, up=True)
+            for since in (("after", 100, now - 18 * 3600), ("after", 0, 0), ("time", 0), ("id", 0)):  # old markers
+                rows, steps = self.steps([f"quiet{i}" for i in range(20)], since)
+                self.assertEqual(rows, 0)
+                self.assertLess(steps, 10, since)
+                rows, steps = self.steps(["t1", "t2"], since)  # two topics of 800
+                self.assertGreater(rows, 90)
+                self.assertLess(steps, 20, since)
 
     def test_500_phones_reconnecting_cost_one_query_each(self):
         with loadgate.Dataset(bot, database, big=3, subscriptions=10) as data:

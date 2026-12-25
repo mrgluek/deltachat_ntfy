@@ -96,7 +96,8 @@ class TestSince(HttpCase):
     def test_parse_since(self):
         cases = {"none": ("none",), "all": ("all",), "m12t1700000000": ("after", 12, 1700000000),
                  "42": ("id", 42), "1700000000": ("time", 1700000000), "ntfy-1700000000123": ("time", 1700000000),
-                 "m12": ("all",), "m1t2x": ("all",), "ntfy-compat": ("all",)}
+                 "m12": ("all",), "m1t2x": ("all",), "ntfy-compat": ("all",),
+                 "t1700000000x0a1b2c3d": ("time", 1700000000), "t1700000000": ("all",)}
         for value, expected in cases.items():
             self.assertEqual(database.parse_since(value), expected, value)
         self.assertEqual(database.parse_since("", default="none"), ("none",))

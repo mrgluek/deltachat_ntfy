@@ -143,6 +143,7 @@ class OverWebSocket:
 
 
 CLOSE_FRAME = b"\x88\x82\x00\x00\x00\x00\x03\xe8"  # masked, code 1000
+PING_FRAME = b"\x89\x80\x00\x00\x00\x00"
 
 
 async def silent_peer(server, path, websocket=False, version="1.1"):

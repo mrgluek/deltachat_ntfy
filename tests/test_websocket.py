@@ -13,7 +13,7 @@ os.environ.setdefault("DB_PATH", "test_ntfy_ws.db")
 import bot
 import test_stream_compat as compat
 import test_unifiedpush as up
-from httpcase import CLOSE_FRAME, HttpCase, OverWebSocket, silent_peer
+from httpcase import CLOSE_FRAME, PING_FRAME, HttpCase, OverWebSocket, silent_peer
 from test_unifiedpush import TOPIC, UpCase, basic
 
 
@@ -231,6 +231,18 @@ class TestConnection(WsCase):
                 await self.until(lambda: self.client.server.handler.connections)
                 (connection,) = self.client.server.handler.connections
                 await self.no_connection_left(connection.transport)
+
+    async def test_a_ping_does_not_disturb_the_end_of_a_poll(self):
+        loop = asyncio.get_running_loop()
+        with self.with_a_rest(bot.WebSocketFrames), patch.object(bot, "STREAM_WRITE_TIMEOUT", 0.2):
+            sock = await self.unread("/news/ws?poll=1", websocket=True)
+            await asyncio.sleep(0.1)
+            await loop.sock_sendall(sock, PING_FRAME * 3)
+            await asyncio.sleep(0.5)
+            got = b""
+            while part := await asyncio.wait_for(loop.sock_recv(sock, 1 << 20), 3):
+                got = got[-10:] + part
+        self.assertTrue(got.endswith(b"\x88\x02\x03\xe8"), got[-10:])  # close, code 1000, and nothing after it
 
     async def test_a_slow_websocket_reader_gets_the_end_of_a_poll(self):
         with self.with_a_rest(bot.WebSocketFrames):

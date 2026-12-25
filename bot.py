@@ -344,9 +344,9 @@ def is_safe_url(url: str, allow_private: bool | None = None) -> tuple[bool, str]
 
     return True, "OK"
 
-def push_to_listeners(topic, payload, rowid=0):
+def push_to_listeners(topic, payload, rowid=None):
     """Hands a message to the open streams of its topic: made into JSON once, one call into the event
-    loop, however many streams there are."""
+    loop, however many streams there are. `rowid` is None for a message that is not stored."""
     streams = tuple(listeners.get(topic, ()))
     logger.debug("push_to_listeners: topic=%s streams=%d", topic_tag(topic), len(streams))
     if not streams or not web_server_loop:
@@ -381,6 +381,16 @@ def store_and_push(topic, title, message, priority, tags=None, click="", attach=
         payload = message_payload(rowid, created_at, topic, message, title, priority, tags, click, attach,
                                   stored.get("encoding"))
         push_to_listeners(topic, payload, rowid)
+    return payload
+
+
+def push_unstored(topic, message, encoding=None):
+    """Hands a message to the open streams only, in the same order as the stored ones. Returns the payload."""
+    with _publish_order:
+        now = int(time.time())
+        payload = message_payload(0, now, topic, message, encoding=encoding)
+        payload["id"] = database.unstored_message_id(now)
+        push_to_listeners(topic, payload)
     return payload
 
 _warned_no_forwarded = set()
@@ -1237,6 +1247,7 @@ UP_CHAT_REFUSAL = ("❌ Topics of this form (`up` and 12 letters or digits) are 
 UP_SEEN_SAVE_SECONDS = 6 * 3600  # "last seen" is written to the database at most this often per topic
 UP_EVICT_AFTER = 86400  # a topic nobody asked for in this time makes room for a new one at a limit
 _up_lock = threading.Lock()
+_up_save_lock = threading.Lock()  # taken before _up_lock and the database's
 _up_topics = {}  # registered topic -> UpTopic
 _up_new_by_ip = collections.OrderedDict()  # owner -> (day, topics registered)
 UP_NEW_BY_IP_MAX = 10000
@@ -1330,18 +1341,24 @@ def up_housekeeping():
         gone = [t for t, e in _up_topics.items() if e.seen < now - 2 * UP_TOPIC_TTL_DAYS * 86400]
         for topic in gone:
             del _up_topics[topic]
-        stale = {t: (e.seen, e.owner) for t, e in _up_topics.items() if e.seen - e.saved >= UP_SEEN_SAVE_SECONDS}
-    _save_up_topics(stale, gone)
+        stale = [t for t, e in _up_topics.items() if e.seen - e.saved >= UP_SEEN_SAVE_SECONDS]
+    _save_up_topics(stale + gone)
 
 
-def _save_up_topics(seen, forget):
-    if not seen and not forget:
+def _save_up_topics(topics):
+    """Brings the database in line with the registry for `topics`, which were added, dropped or seen: one
+    transaction. It writes what is true now, not what was when the caller changed it, and one save at a
+    time, so whichever thread comes last, a registered topic is stored and a dropped one is not."""
+    if not topics:
         return
-    database.up_topics_save(seen, forget)
-    with _up_lock:
-        for topic, (saved, _) in seen.items():
-            if topic in _up_topics:
-                _up_topics[topic].saved = saved
+    with _up_save_lock:
+        with _up_lock:
+            seen = {t: (_up_topics[t].seen, _up_topics[t].owner) for t in topics if t in _up_topics}
+        database.up_topics_save(seen, [t for t in topics if t not in seen])
+        with _up_lock:
+            for topic, (saved, _) in seen.items():
+                if topic in _up_topics:
+                    _up_topics[topic].saved = saved
 
 
 def _touch_up_topics(topics):
@@ -1403,7 +1420,7 @@ class _UpRoom:
 
 def _admit_up_topics(topics, owner):
     """Registers the UnifiedPush topics a client subscribes to, as many as the limits allow. Returns
-    (new topics to store, topics dropped to make room, number of topics left unregistered)."""
+    (topics added or dropped to make room, for _save_up_topics; number of topics left unregistered)."""
     now = int(time.time())
     today = now // 86400
     with _up_lock:
@@ -1417,7 +1434,7 @@ def _admit_up_topics(topics, owner):
             if entry.owner != owner:
                 moved.append(entry)
         if not new and not moved:
-            return {}, [], 0
+            return [], 0
         held = collections.Counter(entry.owner for entry in _up_topics.values())
         for entry in moved:  # the phone is at another address now
             if held[owner] < UP_TOPICS_PER_IP:
@@ -1427,7 +1444,7 @@ def _admit_up_topics(topics, owner):
         day, used = _up_new_by_ip.get(owner, (today, 0))
         if day != today:
             used = 0
-        stored, dropped, room = {}, [], None
+        added, dropped, room = [], [], None
         for topic in new[:max(0, UP_NEW_TOPICS_PER_IP_DAY - used)]:
             own_limit = held[owner] >= UP_TOPICS_PER_IP
             if own_limit or len(_up_topics) >= UP_TOPICS_MAX:
@@ -1439,13 +1456,13 @@ def _admit_up_topics(topics, owner):
                 dropped.append(victim)
             _up_topics[topic] = UpTopic(now, owner)
             held[owner] += 1
-            stored[topic] = (now, owner)
-        if stored:
-            _up_new_by_ip[owner] = (today, used + len(stored))
+            added.append(topic)
+        if added:
+            _up_new_by_ip[owner] = (today, used + len(added))
             _up_new_by_ip.move_to_end(owner)
             if len(_up_new_by_ip) > UP_NEW_BY_IP_MAX:
                 _up_new_by_ip.popitem(last=False)
-    return stored, dropped, len(new) - len(stored)
+    return added + dropped, len(new) - len(added)
 
 
 def _has_up_token(request) -> bool:
@@ -1500,8 +1517,12 @@ async def _read_push(request):
 
 
 async def _accept_push(topic, source, raw):
-    """Stores a push and hands it to the phone: one database transaction. Returns (payload, None) or
-    (None, refusal)."""
+    """Stores a push and hands it to the phone: one database transaction. For a topic that is not
+    registered (its phone is connected, see serve_subscription) nothing is stored: what is kept is limited
+    by the registry. Returns (payload, None) or (None, refusal)."""
+    refusal = _refuse_topic(topic)  # again: the phone may have left while the body was read
+    if refusal is not None:
+        return None, refusal
     # The shared limits are charged only for a push that is otherwise accepted, and in shares: a few
     # busy senders cannot use up what the others need. No await in between, so nothing is counted twice.
     if (not _fair_share(_hits(f"up-sent:{source}"), _hits("up-all"), UP_RATE_TOTAL)
@@ -1517,8 +1538,12 @@ async def _accept_push(topic, source, raw):
         message = raw.decode("utf-8") or "triggered"
     except UnicodeDecodeError:
         message, encoding = base64.b64encode(raw).decode("ascii"), "base64"
-    payload = await asyncio.get_running_loop().run_in_executor(
-        None, lambda: store_and_push(topic, "", message, 0, up=True, encoding=encoding, keep=UP_HISTORY_PER_TOPIC))
+
+    def deliver():
+        if entry is None:
+            return push_unstored(topic, message, encoding)
+        return store_and_push(topic, "", message, 0, up=True, encoding=encoding, keep=UP_HISTORY_PER_TOPIC)
+    payload = await asyncio.get_running_loop().run_in_executor(None, deliver)
     up_counts.add("accepted")
     return payload, None
 
@@ -1543,12 +1568,15 @@ async def handle_up_post(request, topic, ip):
 _public_url_cache = (0.0, None)
 
 
-def _public_url():
-    """The address set with /url, or None: read from the database at most every 30 seconds."""
+def _read_public_url():
     global _public_url_cache
-    now = time.monotonic()
-    if _public_url_cache[1] is None or now - _public_url_cache[0] > 30:
-        _public_url_cache = (now, database.get_config("bot_url") or "")
+    _public_url_cache = (time.monotonic(), database.get_config("bot_url") or "")
+
+
+async def _public_url():
+    """The address set with /url, or None: read from the database at most every 30 seconds, off the loop."""
+    if _public_url_cache[1] is None or time.monotonic() - _public_url_cache[0] > 30:
+        await asyncio.get_running_loop().run_in_executor(None, _read_public_url)
     return _public_url_cache[1] or None
 
 
@@ -1602,7 +1630,7 @@ async def handle_matrix_gateway(request):
     pushkey = matrix_pushkey(raw)
     if pushkey is None:
         return _refuse_push("body", 400, "Not a Matrix push notification")
-    public_url = await asyncio.get_running_loop().run_in_executor(None, _public_url)
+    public_url = await _public_url()
     if public_url is None:
         log_throttled(logging.WARNING, "matrix-url", "Matrix push refused: set the bot's public address with /url")
         return web.Response(status=503, text="The public address of this server is not set")
@@ -2887,6 +2915,7 @@ class WebSocketFrames(JsonLines):
         self.reader = None
         self.heard = True
         self.incoming = 0
+        self.ending = False
 
     @property
     def gone(self):
@@ -2909,11 +2938,12 @@ class WebSocketFrames(JsonLines):
                     break
                 self.heard = True
                 self.incoming += 1
-                if message.type == web.WSMsgType.PING:
+                if message.type == web.WSMsgType.PING and not self.ending:  # nothing follows a close message
                     async with asyncio.timeout(STREAM_WRITE_TIMEOUT):
                         await self.response.pong(message.data)
         except (ConnectionError, asyncio.TimeoutError):
-            pass
+            if self.ending:  # finish() waits longer for the client than a pong does
+                return
         self.abort()
 
     async def send(self, lines):
@@ -2933,6 +2963,7 @@ class WebSocketFrames(JsonLines):
         self.abort()
 
     async def finish(self, seconds=HISTORY_SEND_TIMEOUT):  # a poll: here the client expects the end
+        self.ending = True
         self._write_through()
         async with asyncio.timeout(seconds):
             await self.response.close()
@@ -2993,14 +3024,14 @@ async def serve_subscription(request, channel):
                 listeners.setdefault(topic, []).append(stream)
         # Pushes are accepted from here on, so the stream has to be listening already
         if up_topics:
-            stored, dropped, unregistered = _admit_up_topics(up_topics, _up_owner(ip))
+            changed, unregistered = _admit_up_topics(up_topics, _up_owner(ip))
             if unregistered:
                 # Never a refusal: the same connection carries ordinary topics and registered ones, and the
                 # others get their pushes too while the phone is connected. The app asks again every hour.
                 up_counts.add("unregistered", unregistered)
                 log_throttled(logging.WARNING, "up-registry", "UnifiedPush topics left unregistered: limit reached")
-            if stored or dropped:
-                await loop.run_in_executor(None, _save_up_topics, stored, dropped)
+            if changed:
+                await loop.run_in_executor(None, _save_up_topics, changed)
         sent_rowid, history = 0, collections.deque()
         if since[0] != "none":
             sent_rowid, history = await loop.run_in_executor(None, _history_chunks, topics, since)
@@ -3045,7 +3076,7 @@ async def serve_subscription(request, channel):
                 continue
             rowid, line = item
             stream.queued_bytes -= len(line)
-            if rowid > sent_rowid:  # else already sent from the history
+            if rowid is None or rowid > sent_rowid:  # else already sent from the history
                 await channel.send(line)
     except (asyncio.CancelledError, ConnectionError, asyncio.TimeoutError):
         if stream:

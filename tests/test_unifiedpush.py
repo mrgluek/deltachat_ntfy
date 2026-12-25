@@ -3,6 +3,7 @@ import asyncio
 import base64
 import os
 import sys
+import threading
 import time
 import unittest
 from unittest.mock import MagicMock, patch
@@ -268,6 +269,81 @@ class TestLimits(UpCase):
                     await self.until(lambda: not bot.listeners, seconds=8)
                 self.assertEqual((await self.post(OTHER)).status, 507)
                 self.assertEqual((await self.post(TOPIC)).status, 200)
+
+    def stored(self):
+        conn = database._connect()
+        try:
+            return [row[0] for row in conn.execute("SELECT topic FROM notifications WHERE up = 1 ORDER BY id")]
+        finally:
+            conn.close()
+
+    async def test_a_push_to_an_unregistered_topic_is_delivered_but_not_stored(self):
+        await self.register(OTHER)
+        with patch.object(bot, "UP_TOPICS_MAX", 1):
+            stream = await self.stream(f"{TOPIC},{OTHER}", "none")
+        self.assertEqual(list(bot._up_topics), [OTHER])
+        replies = [await (await self.post(TOPIC, body)).json() for body in (b"one", b"one", b"\xff\x00")]
+        live = [await stream.next() for _ in range(3)]
+        self.assertEqual([m["message"] for m in live], ["one", "one", "/wA="])
+        self.assertEqual(live[2]["encoding"], "base64")
+        self.assertEqual([m["id"] for m in live], [r["id"] for r in replies])
+        self.assertEqual(len({m["id"] for m in live}), 3)  # the app drops an id that it has seen
+        self.assertEqual(self.stored(), [])
+        await self.post(OTHER, b"two")
+        self.assertEqual(self.stored(), [OTHER])
+        # the last id a phone has seen may be one of these: nothing newer is lost
+        self.assertEqual([m["message"] for m in await self.poll(OTHER, live[2]["id"])], ["two"])
+
+    async def test_a_phone_that_left_while_the_push_was_read_gets_a_refusal_not_a_lost_push(self):
+        with patch.object(bot, "UP_TOPICS_MAX", 0), patch.object(bot, "STREAM_CHECK_SECONDS", 0.05):
+            stream = await self.stream(TOPIC, "none")
+            real = bot._read_push
+
+            async def slow(request):
+                stream.response.close()
+                await self.until(lambda: not bot.listeners)
+                return await real(request)
+            with patch.object(bot, "_read_push", slow):
+                self.assertEqual((await self.post(TOPIC)).status, 507)
+        self.assertEqual(self.stored(), [])
+
+    def late_first_save(self):
+        """The first write to the registry table that starts comes last, if the code lets it."""
+        real, second, order = database.up_topics_save, threading.Event(), []
+
+        def save(*args, **kwargs):
+            order.append(1)
+            if len(order) == 1:
+                second.wait(0.5)
+                return real(*args, **kwargs)
+            real(*args, **kwargs)
+            second.set()
+        return patch.object(database, "up_topics_save", save), order
+
+    async def test_a_topic_that_comes_back_while_it_is_dropped_stays_stored(self):
+        new = "upNEW111111111"
+        await self.register(TOPIC)
+        self.age(2, TOPIC)
+        patcher, order = self.late_first_save()
+        with patcher:
+            with patch.object(bot, "UP_TOPICS_MAX", 1):
+                dropping = asyncio.ensure_future(self.register(new, ip="203.0.113.1"))
+                await self.until(lambda: order)
+            self.assertEqual(list(bot._up_topics), [new])
+            await asyncio.gather(dropping, self.register(TOPIC))
+        self.assertEqual({row[0] for row in database.up_topics_load()}, {TOPIC, new})
+
+    async def test_a_dropped_topic_does_not_come_back_with_the_hourly_pass(self):
+        new = "upNEW111111111"
+        await self.register(TOPIC)
+        self.age(2, TOPIC)
+        bot._up_topics[TOPIC].saved = 0
+        patcher, order = self.late_first_save()
+        with patcher, patch.object(bot, "UP_TOPICS_MAX", 1):
+            hourly = asyncio.ensure_future(asyncio.to_thread(bot.up_housekeeping))
+            await self.until(lambda: order)
+            await asyncio.gather(hourly, self.register(new, ip="203.0.113.1"))
+        self.assertEqual([row[0] for row in database.up_topics_load()], [new])
 
     async def test_what_one_address_holds_is_bounded_over_days(self):
         with patch.object(bot, "UP_TOPICS_PER_IP", 3):

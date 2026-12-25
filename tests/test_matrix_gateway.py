@@ -2,6 +2,7 @@
 import json
 import os
 import sys
+import time
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -93,7 +94,7 @@ class TestOnlyLocalTopics(MatrixCase):
 
     async def test_the_address_is_compared_as_addresses_are(self):
         await self.assertRejected(f"https://PUSH.example.org/{TOPIC}?up=1", rejected=False)
-        with patch.object(bot, "_public_url", return_value="https://example.org/push"):
+        with patch.object(bot, "_public_url_cache", (time.monotonic(), "https://example.org/push")):
             await self.assertRejected(f"https://example.org/push/{TOPIC}?up=1", rejected=False)
             await self.assertRejected(f"https://example.org/{TOPIC}?up=1")
 
