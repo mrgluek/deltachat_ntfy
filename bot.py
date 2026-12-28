@@ -2130,6 +2130,11 @@ def _qr_image(data):
             'alt="QR code to add this bot in Delta Chat">')
 
 
+def _t(en, ru):
+    """A piece of the home page in both languages; the page's CSS shows the chosen one."""
+    return f'<span class="en">{en}</span><span class="ru" lang="ru">{ru}</span>'
+
+
 def _push_section(public_url):
     """How to use the push servers that are on. Needs the address set with /url: phones are given it."""
     if not public_url:
@@ -2137,33 +2142,54 @@ def _push_section(public_url):
     address = html_escape(public_url.rstrip("/"))
     parts = []
     if UNIFIEDPUSH_ENABLED:
-        token = ("<li>This server needs a token: in the ntfy app, add a user for this server with the token "
-                 "as the password (any user name). Ask the server's owner for it.</li>") if UP_TOKEN else ""
+        token = ("<li>" + _t(
+            "This server needs a token: in the ntfy app, add a user for this server with the token as the "
+            "password (any user name). Ask the server's owner for it.",
+            "Этому серверу нужен токен: в приложении ntfy добавьте пользователя для этого сервера и укажите токен "
+            "как пароль (имя пользователя любое). Токен спросите у владельца сервера.") + "</li>") if UP_TOKEN else ""
+        ntfy = '<a href="https://ntfy.sh">ntfy</a>'
         parts.append(f"""
-        <h3>With the ntfy app</h3>
+        <h3>{_t("With the ntfy app", "Через приложение ntfy")}</h3>
         <ol>
-            <li>Install the <a href="https://ntfy.sh">ntfy</a> Android app and set its default server to <code>{address}</code></li>
+            <li>{_t(f"Install the {ntfy} Android app and set its default server to",
+                    f"Установите приложение {ntfy} для Android и укажите в нём сервер по умолчанию:")}
+                <code>{address}</code></li>
             {token}
-            <li>In the app that should receive pushes, choose ntfy as the UnifiedPush distributor. If it already used ntfy with another server, register it again.</li>
+            <li>{_t("In the app that should receive pushes, choose ntfy as the UnifiedPush distributor. If it "
+                    "already used ntfy with another server, register it again.",
+                    "В приложении, которое должно получать уведомления, выберите ntfy как дистрибьютор UnifiedPush. "
+                    "Если оно уже работало через ntfy с другим сервером, зарегистрируйте его заново.")}</li>
         </ol>""")
     if ap_server is not None and autopush.origin(public_url) is not None:
         entered = address + ("/?auth=&lt;token&gt;" if UP_TOKEN else "")
-        token = (" This server needs a token: put it in place of <code>&lt;token&gt;</code> (ask the server's "
-                 "owner for it). It stays visible in Sunup's settings.") if UP_TOKEN else ""
+        token = (" " + _t(
+            "This server needs a token: put it in place of <code>&lt;token&gt;</code> (ask the server's owner "
+            "for it). It stays visible in Sunup's settings.",
+            "Этому серверу нужен токен: подставьте его вместо <code>&lt;token&gt;</code> (спросите у владельца "
+            "сервера). Он будет виден в настройках Sunup.")) if UP_TOKEN else ""
+        sunup = '<a href="https://codeberg.org/Sunup/android">Sunup</a>'
         parts.append(f"""
-        <h3>With Sunup (Web Push, no ntfy app)</h3>
+        <h3>{_t("With Sunup (Web Push, no ntfy app)", "Через Sunup (Web Push, без приложения ntfy)")}</h3>
         <ol>
-            <li>In <a href="https://codeberg.org/Sunup/android">Sunup</a>, change the push server to <code>{entered}</code>.{token}</li>
-            <li>In an app that uses UnifiedPush, choose Sunup as the distributor.</li>
+            <li>{_t(f"In {sunup}, change the push server to", f"В {sunup} смените push-сервер на")}
+                <code>{entered}</code>.{token}</li>
+            <li>{_t("In an app that uses UnifiedPush, choose Sunup as the distributor.",
+                    "В приложении с поддержкой UnifiedPush выберите Sunup как дистрибьютор.")}</li>
         </ol>
-        <p class="warning">⚠️ The push server is one setting for all of Sunup: changing it moves all apps that use Sunup to the new server.</p>""")
+        <p class="warning">⚠️ {_t(
+            "The push server is one setting for all of Sunup: changing it moves all apps that use Sunup to the "
+            "new server.",
+            "Push-сервер в Sunup один на всех: после его смены на новый сервер переедут все приложения, "
+            "которые работают через Sunup.")}</p>""")
     if not parts:
         return ""
-    return """
-        <h2>Push notifications</h2>
-        <p>This server is also a push server for <a href="https://unifiedpush.org">UnifiedPush</a>: apps on an Android
-        phone that support it get their push messages without Google services. These pushes go to the phone, not to
-        Delta Chat.</p>""" + "".join(parts)
+    unifiedpush = '<a href="https://unifiedpush.org">UnifiedPush</a>'
+    return f"""
+        <h2>{_t("Push notifications", "Push-уведомления")}</h2>
+        <p>{_t(f"This server is also a push server for {unifiedpush}: apps on an Android phone that support it get "
+               "their push messages without Google services. These pushes go to the phone, not to Delta Chat.",
+               f"Этот сервер работает и как push-сервер {unifiedpush}: приложения на Android с его поддержкой "
+               "получают уведомления без сервисов Google. Эти уведомления приходят на телефон, а не в Delta Chat.")}</p>""" + "".join(parts)
 
 
 def _index_page(public_url, qrdata):
@@ -2176,21 +2202,36 @@ def _index_page(public_url, qrdata):
         if image:
             image = f"""
                 <details>
-                    <summary>Show QR code (to scan from another device)</summary>
+                    <summary>{_t("Show QR code (to scan from another device)",
+                                 "Показать QR-код (чтобы отсканировать с другого устройства)")}</summary>
                     <a href="{link}">{image}</a>
                 </details>"""
         add_bot = f"""
-            <li><a href="{link}">Add this bot</a> to Delta Chat. Send it <code>/sub test</code> to subscribe to the topic
-                <code>test</code>, or <code>/help</code> to see all commands.{image}
+            <li>{_t(f'<a href="{link}">Add this bot</a> to Delta Chat. Send it <code>/sub test</code> to subscribe '
+                    'to the topic <code>test</code>, or <code>/help</code> to see all commands.',
+                    f'<a href="{link}">Добавьте бота</a> в Delta Chat. Отправьте ему <code>/sub test</code>, чтобы '
+                    'подписаться на тему <code>test</code>, или <code>/help</code>, чтобы увидеть все команды.')}{image}
             </li>"""
-    auth = (" This server needs a token to publish: add <code>-H \"Authorization: Bearer &lt;token&gt;\"</code>."
+    auth = (" " + _t("This server needs a token to publish: add <code>-H \"Authorization: Bearer &lt;token&gt;\"</code>.",
+                     "Для публикации на этом сервере нужен токен: добавьте "
+                     "<code>-H \"Authorization: Bearer &lt;token&gt;\"</code>.")
             if AUTH_TOKEN else "")
     return f"""<!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-l="en">
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Delta Chat Ntfy Bot</title>
+    <script>
+        // Russian for Russian-language browsers unless the visitor picked a language.
+        (function () {{
+            var l = null;
+            try {{ l = localStorage.getItem("lang"); }} catch (e) {{}}
+            if (l !== "en" && l !== "ru") l = /^ru\\b/i.test(navigator.language || "") ? "ru" : "en";
+            document.documentElement.dataset.l = l;
+            document.documentElement.lang = l;
+        }})();
+    </script>
     <link rel="icon" type="image/png" href="/favicon-96x96.png" sizes="96x96" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="shortcut icon" href="/favicon.ico" />
@@ -2220,10 +2261,43 @@ def _index_page(public_url, qrdata):
             width: 100%;
             overflow-wrap: anywhere;
         }}
+        html[data-l="en"] .ru,
+        html[data-l="ru"] .en {{ display: none; }}
         .header {{
             display: flex;
+            flex-wrap: wrap;
+            gap: 0.5rem 1rem;
             align-items: center;
             margin-bottom: 1rem;
+        }}
+        .brand {{
+            display: flex;
+            align-items: center;
+        }}
+        .meta {{
+            margin-left: auto;
+            font-size: 0.85rem;
+            color: #768390;
+            white-space: nowrap;
+        }}
+        .langs {{
+            display: flex;
+            gap: 0.4rem;
+        }}
+        .langs button {{
+            border: 1px solid #444c56;
+            border-radius: 6px;
+            background: none;
+            color: #768390;
+            font: inherit;
+            font-size: 0.85rem;
+            padding: 0.2rem 0.6rem;
+            cursor: pointer;
+        }}
+        html[data-l="en"] [data-set="en"],
+        html[data-l="ru"] [data-set="ru"] {{
+            color: #adbac7;
+            border-color: #adbac7;
         }}
         .logo {{
             height: 2.5rem;
@@ -2283,33 +2357,58 @@ def _index_page(public_url, qrdata):
         @media (max-width: 600px) {{
             body {{ padding: 0.75rem; }}
             .container {{ padding: 1.25rem; }}
+            /* the switch stays top right, the source link gets its own line */
+            .langs {{ order: 2; margin-left: auto; }}
+            .meta {{ order: 3; flex-basis: 100%; margin-left: 0; }}
         }}
     </style>
 </head>
 <body>
     <div class="container">
         <div class="header">
-            <img src="/icon.png" alt="Logo" class="logo">
-            <h1>Delta Chat Ntfy Bot</h1>
+            <div class="brand">
+                <img src="/icon.png" alt="Logo" class="logo">
+                <h1>Delta Chat Ntfy Bot</h1>
+            </div>
+            <span class="meta"><a href="https://github.com/mrgluek/deltachat_ntfy">{_t("Source code", "Исходный код")}</a> · MIT</span>
+            <nav class="langs" aria-label="Language">
+                <button type="button" data-set="en">EN</button>
+                <button type="button" data-set="ru">RU</button>
+            </nav>
         </div>
-        <p>Send notifications from your scripts and services to <a href="https://delta.chat">Delta Chat</a>. The bot
-        works like the backend of <a href="https://ntfy.sh">ntfy.sh</a>: an HTTP POST to a topic reaches the Delta Chat
-        users and groups subscribed to it.</p>
-        <p>Each topic also has a web page with its history, new notifications in real time and a form to publish from
-        the browser. This server runs the <a href="https://github.com/mrgluek/deltachat_ntfy">open-source bot</a>.</p>
+        <p>{_t('Send notifications from your scripts and services to <a href="https://delta.chat">Delta Chat</a>. '
+               'The bot works like the backend of <a href="https://ntfy.sh">ntfy.sh</a>: an HTTP POST to a topic '
+               'reaches the Delta Chat users and groups subscribed to it.',
+               'Отправляйте уведомления из своих скриптов и сервисов в <a href="https://delta.chat/ru/">Delta Chat</a>. '
+               'Бот работает как сервер <a href="https://ntfy.sh">ntfy.sh</a>: HTTP POST в тему получают все '
+               'подписанные на неё пользователи и группы Delta Chat.')}</p>
+        <p>{_t("Each topic also has a web page with its history, new notifications in real time and a form to "
+               "publish from the browser.",
+               "У каждой темы есть веб-страница с историей, новыми уведомлениями в реальном времени и формой для "
+               "отправки из браузера.")}</p>
 
-        <h2>Quick start</h2>
+        <h2>{_t("Quick start", "Быстрый старт")}</h2>
         <ol>{add_bot}
-            <li>Send a notification to the topic:<br>
+            <li>{_t("Send a notification to the topic:", "Отправьте уведомление в тему:")}<br>
                 <code>curl -d "Hello from ntfy" {url}/test</code>{auth}</li>
-            <li>See it live at <a href="{url}/test">{url}/test</a></li>
+            <li>{_t("See it live at", "Оно сразу появится на странице")} <a href="{url}/test">{url}/test</a></li>
         </ol>
-        <p>More topics to try:
+        <p>{_t("More topics to try:", "Другие темы:")}
         <a href="{url}/stats">stats</a>,
         <a href="{url}/changelog">changelog</a>,
         <a href="{url}/announcements">announcements</a></p>
 {_push_section(public_url)}
     </div>
+    <script>
+        document.querySelectorAll("[data-set]").forEach(function (b) {{
+            b.addEventListener("click", function () {{
+                var l = b.dataset.set;
+                document.documentElement.dataset.l = l;
+                document.documentElement.lang = l;
+                try {{ localStorage.setItem("lang", l); }} catch (e) {{}}
+            }});
+        }});
+    </script>
 </body>
 </html>"""
 

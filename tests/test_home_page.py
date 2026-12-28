@@ -61,7 +61,23 @@ class TestHomePage(unittest.TestCase):
     def test_configured_values_are_escaped(self):
         html = page('https://x.example/"><i>', 'x"><script>', up=True, sunup=True)
         self.assertNotIn('"><i>', html)
-        self.assertNotIn("<script>", html)
+        self.assertNotIn('x"><script>', html)
+
+    def test_both_languages_with_a_switch_and_the_source_link(self):
+        for html in (page(), page(up=True, sunup=True, up_token=SECRET, auth_token=SECRET)):
+            self.assertEqual(html.count('<span class="en">'), html.count('<span class="ru" lang="ru">'))
+            for english, russian in re.findall(r'<span class="en">(.*?)</span><span class="ru" lang="ru">(.*?)</span>',
+                                               html, re.S):
+                self.assertRegex(russian, "[а-яё]", english)
+                self.assertNotRegex(english, "[а-яё]")
+        self.assertIn('data-set="en"', html)
+        self.assertIn('data-set="ru"', html)
+        self.assertIn('localStorage.getItem("lang")', html)
+        self.assertIn('/^ru\\b/i.test(navigator.language', html)
+        self.assertIn('html[data-l="en"] .ru', html)
+        self.assertIn('<a href="https://github.com/mrgluek/deltachat_ntfy">', html)
+        self.assertIn("</a> · MIT</span>", html)
+        self.assertNotIn(SECRET, html)
 
 
 class TestHomePageCache(unittest.IsolatedAsyncioTestCase):

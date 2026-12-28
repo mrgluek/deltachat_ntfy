@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 A new home page. No new settings or dependencies.
 
 ### Changed
+- The home page is in English and Russian, with a switch at the top: Russian for Russian-language browsers, and the choice is remembered. A link to the source code (MIT) is next to it.
 - The home page first says what the bot is for, then how to add it, subscribe and send a notification.
 - The bot's QR code is an image shown on click, instead of text characters.
 - The page fits a phone screen.
