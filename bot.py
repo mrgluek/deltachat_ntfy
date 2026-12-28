@@ -30,6 +30,7 @@ from aiohttp import web
 from deltachat2 import events, MsgData
 from deltabot_cli import BotCli
 
+import autopush
 import database
 import dc_fingerprint
 import netguard
@@ -48,7 +49,7 @@ import collections
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger("ntfy_bot")
 logging.getLogger("aiohttp.websocket").setLevel(logging.ERROR)  # it logs what clients ask for
-VERSION = "2.0.1"
+VERSION = "2.1.0"
 # Attachments over 64 KB are not downloaded automatically. Not 1 byte: the core then also defers
 # every plain text message (commands, links) to a one-by-one "download later", which delays replies.
 DOWNLOAD_LIMIT = 65536
@@ -120,6 +121,19 @@ UP_NEW_TOPICS_PER_IP_DAY = _env_int("UP_NEW_TOPICS_PER_IP_DAY", 200)  # new topi
 UP_TOPIC_TTL_DAYS = max(1, _env_int("UP_TOPIC_TTL_DAYS", 30))  # a topic no phone has asked for since expires
 UP_HISTORY_PER_TOPIC = max(1, _env_int("UP_HISTORY_PER_TOPIC", 100))  # stored pushes per topic
 UP_MAX_BYTES = 4096  # one push (the UnifiedPush limit)
+
+# Web Push for the Sunup app (autopush.py): the Mozilla Autopush protocol on GET / and POST /wpush/. Off by
+# default. It uses UP_TOKEN and the UP_ limits above too, with a channel in place of a topic.
+AUTOPUSH_ENABLED = os.getenv("AUTOPUSH_ENABLED", "").lower() in ("1", "true", "yes")
+AP_CLIENTS_MAX = _env_int("AP_CLIENTS_MAX", 500)  # registered devices
+AP_CHANNELS_PER_CLIENT = _env_int("AP_CHANNELS_PER_CLIENT", 100)  # apps on one device
+# Open connections of Sunup devices, counted apart from the streams: neither can use up the other's
+AP_CONNECTIONS_MAX = _env_int("AP_CONNECTIONS_MAX", 500)
+AP_CONNECTIONS_PER_IP = _env_int("AP_CONNECTIONS_PER_IP", 10)
+# IPv6: an address above is one /64, and one site has many of them. All of a /48 together get this many times it
+AP_CONNECTIONS_SITE_FACTOR = 5
+# A device silent this long gets a ping. Capped: a device's own pings count towards a limit per interval
+AP_PING_SECONDS = min(3600, max(30, _env_int("AP_PING_SECONDS", 240)))
 
 # Size limits for what a publisher can make the bot store, show and send (ntfy uses 4,096 for the text)
 MAX_MESSAGE_BYTES = _env_int("MAX_MESSAGE_BYTES", 4096)
@@ -1307,20 +1321,25 @@ class DayCounter:
 up_counts = DayCounter()
 
 
+def _load_owner_key():
+    global _up_owner_key
+    key = database.get_config("up_owner_key")
+    if not key:
+        key = secrets.token_hex(16)
+        database.set_config("up_owner_key", key)
+    _up_owner_key = bytes.fromhex(key)
+
+
 def load_up_topics():
     """At start: the registered topics, and the ones that only look like UnifiedPush topics."""
-    global _LEGACY_UP_SHAPED, _up_owner_key
+    global _LEGACY_UP_SHAPED
     if not UNIFIEDPUSH_ENABLED:
         return
     _LEGACY_UP_SHAPED = frozenset(t for t in database.up_shaped_subscribed_topics() if _UP_TOPIC_RE.fullmatch(t))
     if _LEGACY_UP_SHAPED:
         logger.warning("%d subscribed topic(s) look like UnifiedPush ones and stay ordinary topics",
                        len(_LEGACY_UP_SHAPED))
-    key = database.get_config("up_owner_key")
-    if not key:
-        key = secrets.token_hex(16)
-        database.set_config("up_owner_key", key)
-    _up_owner_key = bytes.fromhex(key)
+    _load_owner_key()
     stored = database.up_topics_load()
     with _up_lock:
         _up_topics.clear()
@@ -1516,6 +1535,17 @@ async def _read_push(request):
         return None, _refuse_push("body", 408, "Request body too slow")
 
 
+def _charge_push(source, key) -> bool:
+    """Charges the limits of an otherwise accepted push: that of its topic or channel, and the total, in
+    shares, so that a few busy senders cannot use up what the others need. No await: nothing is counted twice."""
+    if (not _fair_share(_hits(f"up-sent:{source}"), _hits("up-all"), UP_RATE_TOTAL)
+            or not _hit(f"up-topic:{key}", UP_TOPIC_RATE_MAX)):
+        return False
+    _hit(f"up-sent:{source}", UP_RATE_TOTAL)
+    _hit("up-all", UP_RATE_TOTAL)
+    return True
+
+
 async def _accept_push(topic, source, raw):
     """Stores a push and hands it to the phone: one database transaction. For a topic that is not
     registered (its phone is connected, see serve_subscription) nothing is stored: what is kept is limited
@@ -1523,13 +1553,8 @@ async def _accept_push(topic, source, raw):
     refusal = _refuse_topic(topic)  # again: the phone may have left while the body was read
     if refusal is not None:
         return None, refusal
-    # The shared limits are charged only for a push that is otherwise accepted, and in shares: a few
-    # busy senders cannot use up what the others need. No await in between, so nothing is counted twice.
-    if (not _fair_share(_hits(f"up-sent:{source}"), _hits("up-all"), UP_RATE_TOTAL)
-            or not _hit(f"up-topic:{topic}", UP_TOPIC_RATE_MAX)):
+    if not _charge_push(source, topic):  # the shared limits: only for a push that is otherwise accepted
         return None, _refuse_push("limited", 429, "Push rate limit exceeded")
-    _hit(f"up-sent:{source}", UP_RATE_TOTAL)
-    _hit("up-all", UP_RATE_TOTAL)
     entry = _up_topics.get(topic)
     if entry is not None:
         entry.pushed = True
@@ -1615,13 +1640,45 @@ def topic_of_pushkey(pushkey, public_url):
     return topic if given[1].startswith(base) and is_up_topic(topic) else None
 
 
+def webpush_token_of_pushkey(pushkey, public_url):
+    """The token of a Web Push address on this bot that a pushkey names, or None."""
+    own, given = _split_address(public_url), _split_address(pushkey)
+    if own is None or given is None or own[0] != given[0]:
+        return None
+    base = own[1].rstrip("/") + "/wpush/"
+    match = re.fullmatch(r"v[12]/([A-Za-z0-9_-]{1,128})", given[1][len(base):])
+    return match.group(1) if match and given[1].startswith(base) else None
+
+
+async def _matrix_to_webpush(token, pushkey, source, raw):
+    """A Matrix notification for a Sunup channel. Rejected for good: an unknown channel, and one that asks for
+    a VAPID signature, which the gateway cannot make."""
+    channel = ap_server.lookup(token)
+    if channel is None or channel.key_hash is not None:
+        ap_counts.add("unknown" if channel is None else "signature")
+        return web.json_response({"rejected": [pushkey]})
+    if not _charge_push(source, f"ap:{autopush.digest(token)}"):
+        return _refuse_webpush("limited", 429, "Push rate limit exceeded")
+    try:
+        _, outcome = await ap_server.push(channel, raw, autopush.notification_headers("aes128gcm"), autopush.MAX_TTL)
+    except Exception as e:
+        logger.error("Web Push: a Matrix notification was not stored (%s)", type(e).__name__)
+        return web.Response(status=503, text="The push could not be stored", headers={"Retry-After": "60"})
+    ap_counts.add("accepted")
+    ap_server.log("Matrix notification for %s, %d bytes -> %s", "channel#" + autopush.digest(channel.id)[:8],
+                  len(raw), outcome)
+    return web.json_response({"rejected": []})
+
+
 async def handle_matrix_gateway(request):
     """GET: tells an app that this server is a Matrix push gateway. POST: a notification from a homeserver;
     the whole body is the push. `rejected` makes the homeserver delete the pusher, so it is used only for a
     pushkey that will never work here; other failures are status codes, after which it tries again."""
-    if not UNIFIEDPUSH_ENABLED:
+    if not (UNIFIEDPUSH_ENABLED or ap_server or ap_parked):
         return web.Response(status=404)
     if request.method != "POST":
+        if not (UNIFIEDPUSH_ENABLED or ap_server):
+            return web.Response(status=404)
         if not check_rate_limit(request, bucket="web_view", max_requests=120, window_seconds=60):
             return web.Response(status=429, headers={"Retry-After": "60"})
         return web.json_response({"unifiedpush": {"gateway": "matrix"}})
@@ -1639,6 +1696,13 @@ async def handle_matrix_gateway(request):
     if public_url is None:
         log_throttled(logging.WARNING, "matrix-url", "Matrix push refused: set the bot's public address with /url")
         return web.Response(status=503, text="The public address of this server is not set")
+    token = webpush_token_of_pushkey(pushkey, public_url) if ap_server or ap_parked else None
+    if token is not None:
+        if ap_parked:  # never `rejected`: the homeserver tries again
+            return web.Response(status=503, text="Web Push is switched off for now", headers={"Retry-After": "3600"})
+        return await _matrix_to_webpush(token, pushkey, source, raw)
+    if not UNIFIEDPUSH_ENABLED:
+        return web.Response(status=404)
     topic = topic_of_pushkey(pushkey, public_url)
     if topic is None:
         up_counts.add("unknown")
@@ -1651,14 +1715,18 @@ async def handle_matrix_gateway(request):
     return web.json_response({"rejected": [pushkey]}) if refusal.status == 410 else refusal
 
 
+def _counting_period(counter) -> str:
+    hours = int((time.time() - counter.since) // 3600)
+    return "in the last 24h" if hours >= 24 else f"since the start {hours}h ago"
+
+
 def up_status():
     """The UnifiedPush block of the admin's /stats: counts only. One database query."""
     counts = up_counts.totals()
     streams = {stream for topic in list(_up_topics) for stream in tuple(listeners.get(topic, ()))}
     # The database forgets pushes above its caps, the counter those before the last start
     pushes = max(counts["accepted"], database.get_pushes_last_24h())
-    hours = int((time.time() - up_counts.since) // 3600)
-    period = "in the last 24h" if hours >= 24 else f"since the start {hours}h ago"
+    period = _counting_period(up_counts)
     refused = {name: counts[name] for name in ("unknown", "expired", "limited", "body")}
     return (f"📲 **UnifiedPush**\n"
             f"Registered topics: {len(_up_topics)} of {UP_TOPICS_MAX}\n"
@@ -1668,6 +1736,181 @@ def up_status():
             f"(no subscriber {refused['unknown']}, expired {refused['expired']}, over a limit {refused['limited']}, "
             f"too large or slow {refused['body']})\n"
             f"Topics left unregistered at a limit {period}: {counts['unregistered']}")
+
+
+# ---- Web Push for Sunup (autopush.py): the routes, and the limits shared with ntfy ----
+
+ap_server = None  # an autopush.Server when AUTOPUSH_ENABLED, made by the web server's thread
+ap_counts = DayCounter()
+ap_parked = False  # switched off while devices are registered: their pushes are refused for now, not for good
+# client address, ("site", IPv6 /48) or None for all -> open Sunup connections. Event loop only.
+ap_slots = collections.Counter()
+
+
+def load_autopush():
+    """At start: the registered devices and channels. Runs on the web server's event loop."""
+    global ap_server, ap_counts, ap_parked
+    ap_server, ap_parked = None, False
+    ap_slots.clear()
+    if not AUTOPUSH_ENABLED:
+        ap_parked = database.ap_registered()
+        if ap_parked:
+            logger.warning("Web Push for Sunup is off but has registrations: /wpush/ answers 503, not 404")
+        return
+    _load_owner_key()
+    ap_counts = DayCounter()
+    ap_server = autopush.Server(
+        ap_counts, clients_max=AP_CLIENTS_MAX, channels_max=AP_CHANNELS_PER_CLIENT,
+        new_per_day=UP_NEW_TOPICS_PER_IP_DAY, ttl_days=UP_TOPIC_TTL_DAYS, per_channel=UP_HISTORY_PER_TOPIC,
+        total=database.UP_HISTORY_MAX_ROWS, ping_seconds=AP_PING_SECONDS)
+    ap_server.load()
+    logger.info("Web Push for Sunup is on: %d devices, %d channels", len(ap_server.devices), len(ap_server.channels))
+    if not database.get_config("bot_url"):
+        logger.warning("Web Push for Sunup needs the bot's public address: set it with /url")
+
+
+def autopush_housekeeping():
+    """Hourly, from the cleanup thread."""
+    if ap_server is not None and web_server_loop is not None:
+        web_server_loop.call_soon_threadsafe(ap_server.housekeeping)
+
+
+def autopush_status():
+    """The Web Push block of the admin's /stats: counts only. One database query."""
+    counts, now = ap_counts.totals(), ap_server.status()
+    period = _counting_period(ap_counts)
+    refused = {name: counts[name] for name in ("unknown", "limited", "signature", "invalid", "body")}
+    return (f"📮 **Web Push (Sunup)**\n"
+            f"Registered devices: {now['devices']} of {AP_CLIENTS_MAX}\n"
+            f"Registered channels: {now['channels']}\n"
+            f"Connected devices: {now['connected']}\n"
+            f"Pushes accepted {period}: {counts['accepted']}\n"
+            f"Pushes waiting for a device: {now['waiting']}\n"
+            f"Refused {period}: {sum(refused.values())} (unknown address {refused['unknown']}, over a limit "
+            f"{refused['limited']}, signature {refused['signature']}, invalid {refused['invalid']}, too large or "
+            f"slow {refused['body']})\n"
+            f"Channels not registered at a limit {period}: {counts['unregistered']}")
+
+
+async def handle_autopush_socket(request):
+    """GET / with a WebSocket upgrade: the connection of a Sunup device. Every refusal comes before the
+    upgrade: Sunup then waits longer each time, but after a connection that opened it retries at once."""
+    def refused(status, why, retry=None):
+        ap_server.log("connection refused (%d): %s", status, why)
+        return web.Response(status=status, text=why, headers={"Retry-After": retry} if retry else None)
+
+    if not check_rate_limit(request, bucket="autopush", max_requests=60):
+        return refused(429, "Too many connections", "60")
+    if UP_TOKEN and not _has_up_token(request):
+        return refused(401, "This server needs its token: add ?auth=<token> to its address")
+    url = await _public_url()
+    if url is None or autopush.origin(url) is None:
+        log_throttled(logging.WARNING, "autopush-url", "Sunup refused: set the bot's public address with /url")
+        return refused(503, "The public address of this server is not set", "60")
+    socket = web.WebSocketResponse(autoping=False, compress=False, max_msg_size=autopush.MAX_INCOMING_BYTES,
+                                   timeout=STREAM_WRITE_TIMEOUT)
+    if not socket.can_prepare(request):
+        return refused(400, "Not a WebSocket request")
+    ip = _ip_bucket(get_client_ip(request))
+    site = ("site", _up_source(ip)) if ":" in ip else None
+    if (ap_slots[None] >= AP_CONNECTIONS_MAX or ap_slots[ip] >= AP_CONNECTIONS_PER_IP
+            or site and ap_slots[site] >= AP_CONNECTIONS_SITE_FACTOR * AP_CONNECTIONS_PER_IP):
+        return refused(429, "Too many open connections", "30")
+    held = [ip, None] + ([site] if site else [])
+    for key in held:
+        ap_slots[key] += 1
+
+    def release():  # once, whether the connection ends or a newer one of the device replaces it
+        while held:
+            key = held.pop()
+            ap_slots[key] -= 1
+            if ap_slots[key] <= 0:
+                del ap_slots[key]
+    try:
+        await ap_server.serve(request, socket, owner=_up_owner(ip), url=url.rstrip("/"), release=release)
+    finally:
+        release()
+    return socket
+
+
+def _refuse_webpush(reason, status, text):
+    ap_counts.add(reason)
+    log_throttled(logging.INFO, f"ap-{reason}", "Web Push message refused (%s, %s): %s", status, reason, text)
+    return web.Response(status=status, text=text, headers={"Retry-After": "60"} if status in (429, 503) else None)
+
+
+async def handle_webpush_off(request):
+    """/wpush/ while Web Push is switched off and devices are registered: a 404 would tell app servers that the
+    subscriptions are gone."""
+    log_throttled(logging.INFO, "ap-off", "Web Push message refused (503): switched off", every=3600)
+    response = web.Response(status=503, text="Web Push is switched off for now", headers={"Retry-After": "3600"})
+    response.force_close()  # the body is not read
+    return response
+
+
+async def handle_webpush_post(request):
+    """POST /wpush/v1/<token> or /wpush/v2/<token>: a push from an app server (RFC 8030). Stored for the device
+    and sent to it if it is connected; nothing goes to Delta Chat. One database transaction, none for a refused
+    push or TTL 0. A refusal that will pass is never a 4xx: some senders then drop the subscription."""
+    source = _up_source(_ip_bucket(get_client_ip(request)))
+    if not _hit(f"up-ip:{source}", UP_RATE_PER_IP):
+        return _refuse_webpush("limited", 503, "Push rate limit exceeded")
+    # The body is read before any other answer: unread data can cost a proxy its next request on the connection
+    try:
+        raw = await asyncio.wait_for(read_body(request, UP_MAX_BYTES), BODY_READ_TIMEOUT)
+    except (BodyTooLarge, asyncio.TimeoutError, web.RequestPayloadError) as e:
+        if isinstance(e, BodyTooLarge):
+            response = _refuse_webpush("body", 413, f"A push can have at most {UP_MAX_BYTES} bytes")
+        elif isinstance(e, asyncio.TimeoutError):
+            response = _refuse_webpush("body", 503, "Request body too slow")
+        else:
+            response = _refuse_webpush("invalid", 400, "The body does not match its Content-Encoding")
+        response.force_close()  # the rest of the body is not read: the sender must not reuse the connection
+        return response
+    url = await _public_url()
+    token = request.match_info["token"]
+    channel = ap_server.lookup(token)
+    if channel is None:
+        return _refuse_webpush("unknown", 410, "No such subscription")
+    ttl = request.headers.get("TTL", "")
+    encoding = request.headers.get("Content-Encoding", "").lower()
+    topic = request.headers.get("Topic")
+    if not re.fullmatch(r"[0-9]{1,10}", ttl):
+        return _refuse_webpush("invalid", 400, "A TTL header is required")
+    if encoding not in ("aes128gcm", "aesgcm") and (raw or encoding):
+        return _refuse_webpush("invalid", 400, "Content-Encoding must be aes128gcm or aesgcm")
+    if topic is not None and not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", topic):
+        return _refuse_webpush("invalid", 400, "Invalid Topic header")
+    authorization = request.headers.get("Authorization", "")
+    if channel.key_hash is not None:
+        audience = autopush.origin(url) if url else None
+        if audience is None:  # this server's fault, so not for good
+            return _refuse_webpush("signature", 503, "The public address of this server is not set or not usable")
+        problem = autopush.vapid_problem(authorization, request.headers.get("Crypto-Key", ""), channel.key_hash,
+                                         audience)
+        if problem is not None:
+            ap_server.log("push for %s refused: VAPID, %s", "channel#" + autopush.digest(channel.id)[:8], problem)
+            return _refuse_webpush("signature", 401, f"VAPID: {problem}")
+    if not _charge_push(source, f"ap:{autopush.digest(token)}"):
+        return _refuse_webpush("limited", 503, "Push rate limit exceeded")
+    ttl = min(int(ttl), autopush.MAX_TTL)
+    headers = autopush.notification_headers(encoding or "aes128gcm", request.headers.get("Encryption", ""),
+                                            request.headers.get("Crypto-Key", ""))
+    try:
+        message_id, outcome = await ap_server.push(channel, raw, headers, ttl, topic)
+    except Exception as e:
+        logger.error("Web Push: a push was not stored (%s)", type(e).__name__)
+        return _refuse_webpush("limited", 503, "The push could not be stored")
+    ap_counts.add("accepted")
+    urgency = request.headers.get("Urgency", "").lower()
+    scheme = authorization.partition(" ")[0].lower()
+    ap_server.log("push for %s: %d bytes, TTL %d, %s, urgency %s, topic %s, authorization %s -> %s",
+                  "channel#" + autopush.digest(channel.id)[:8], len(raw), ttl, encoding or "no encoding",
+                  urgency if urgency in ("very-low", "low", "normal", "high") else "not given",
+                  "yes" if topic else "no",
+                  scheme if scheme in ("vapid", "webpush", "bearer") else "other" if scheme else "none", outcome)
+    return web.Response(status=201, headers={"Location": f"{(url or '').rstrip('/')}/m/{message_id}",
+                                             "TTL": str(ttl)})
 
 
 async def handle_ntfy_post(request):
@@ -1836,6 +2079,8 @@ async def handle_ntfy_post(request):
 
 
 async def handle_index(request):
+    if ap_server is not None and request.headers.get("Upgrade", "").lower() == "websocket":
+        return await handle_autopush_socket(request)
     if not check_rate_limit(request, bucket="web_view", max_requests=120, window_seconds=60):
         return web.Response(text="Rate limit exceeded. Try again later.", status=429, headers={"Retry-After": "60"})
 
@@ -3154,6 +3399,10 @@ def build_app():
     ]:
         app.router.add_get(f'/{static_file}', handle_static)
 
+    if AUTOPUSH_ENABLED or ap_parked:
+        handler = handle_webpush_post if AUTOPUSH_ENABLED else handle_webpush_off
+        app.router.add_post('/wpush/v1/{token}', handler)
+        app.router.add_post('/wpush/v2/{token}', handler)
     app.router.add_post('/', handle_ntfy_post)
     app.router.add_post('/{topic}', handle_ntfy_post)
     app.router.add_put('/', handle_ntfy_post)
@@ -3177,6 +3426,7 @@ async def _run_web_server():
     global web_server_loop
     web_server_loop = asyncio.get_running_loop()
     load_up_topics()
+    load_autopush()
     runner = make_runner(build_app())
     await runner.setup()
 
@@ -3478,6 +3728,7 @@ def on_start(bot, _args):
                     database.cleanup_old_records()
                     _check_blob_dir_size()
                     up_housekeeping()
+                    autopush_housekeeping()
                 except Exception as e:
                     bot.logger.error(f"Error in background cleanup: {e}")
         threading.Thread(target=_bg_cleanup_worker, daemon=True).start()
@@ -4313,8 +4564,11 @@ def stats_command(bot, accid, event):
     if _is_dc_admin(bot, accid, msg.from_id):
         reply += "\n\n" + backlog_status()
         # Admin by key fingerprint, and only where nobody else reads along
-        if UNIFIEDPUSH_ENABLED and _is_private_chat(bot, accid, msg.chat_id):
-            reply += "\n\n" + up_status()
+        if (UNIFIEDPUSH_ENABLED or ap_server) and _is_private_chat(bot, accid, msg.chat_id):
+            if UNIFIEDPUSH_ENABLED:
+                reply += "\n\n" + up_status()
+            if ap_server:
+                reply += "\n\n" + autopush_status()
     _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=reply))
 
 def valid_bot_url(url: str) -> bool:
@@ -4345,10 +4599,14 @@ def url_command(bot, accid, event):
         _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text="❌ Usage: /url https://your.domain"))
         return
 
+    previous = database.get_config("bot_url") or ""
     database.set_config("bot_url", url)
     clear_index_cache()
     global _public_url_cache
     _public_url_cache = (0.0, None)
+    # A Sunup device holds addresses under the old one, and VAPID signatures name it: all register again
+    if ap_server is not None and web_server_loop is not None and previous.rstrip("/") != url.rstrip("/"):
+        web_server_loop.call_soon_threadsafe(ap_server.clear)
     _dc_send_msg_with_stats(bot, accid, msg.chat_id, MsgData(text=f"✅ Bot URL updated to: {url}"))
 
 @dc_cli.on(events.NewMessage(command="/transports"))

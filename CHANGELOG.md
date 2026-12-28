@@ -5,6 +5,41 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.0] - 2026-12-28
+
+Web Push for Sunup, a UnifiedPush distributor that speaks Mozilla's Autopush protocol. Off by default.
+
+### Deploy notes
+- With `AUTOPUSH_ENABLED` unset the bot behaves as 2.0.1. To turn it on, set `AUTOPUSH_ENABLED=1` and make sure the public address is set with `/url`. Then enter that address as the push server in Sunup.
+- One new dependency, `cryptography` (with `cffi` and `pycparser`), installed by the image build.
+- The database gets three new tables. Rolling back to 2.0.1 keeps working and ignores them; phones with Sunup then have to be set to another push server.
+- Caddy needs no change. With nginx the WebSocket upgrade headers are needed on `/` too.
+- Switching the setting off again while phones are registered makes `/wpush/` answer `503`, not `404`, so subscriptions survive a pause. A rollback to 2.0.1 answers `404`, which app servers may take as the end of the subscription.
+- Not tried with the Sunup app yet: what the server does follows from its source. The log shows each connection, registration, push and acknowledgement (short hashes only) to check the first real test.
+
+### Added
+- With `AUTOPUSH_ENABLED=1`, on the same address and port as ntfy: the Autopush WebSocket on `GET /` and Web Push on `POST /wpush/v1/<token>` and `/wpush/v2/<token>`, with VAPID ([RFC 8292](https://www.rfc-editor.org/rfc/rfc8292)) for apps that give a key. See README, "Sunup".
+- Limits like those of the ntfy UnifiedPush side, with the same settings and shared counts for pushes; `UP_TOKEN` as `?auth=` in the address entered in Sunup. Connected devices are counted apart from the streams, IPv6 ones per /64 and per /48. In a full registry a recent push keeps a device while its address holds at most 20. New: `AP_CLIENTS_MAX`, `AP_CHANNELS_PER_CLIENT`, `AP_CONNECTIONS_MAX`, `AP_CONNECTIONS_PER_IP`, `AP_PING_SECONDS`.
+- A temporary refusal of a push is `503` with `Retry-After: 60`, never a 4xx.
+- The Matrix gateway accepts the addresses of Sunup channels without a VAPID key.
+- The admin's `/stats` shows Sunup counts.
+
+### Load
+What runs how often, with Sunup on (nothing runs when it is off):
+
+| When | Database | Measured CPU |
+|---|---|---|
+| A push | one transaction, shared by pushes that arrive together; none for `TTL: 0` or a refused push | 0.6 ms to store, 0.06 ms to check a VAPID signature |
+| Acknowledgements | at most one transaction a second for all devices | 0.3 ms, for one or for 20 |
+| A device reconnects | one query; the last-seen time at most every 6 hours | 0.3 ms |
+| Registrations | those that arrive together are one transaction | |
+| A new device in a full registry | no query of its own | 0.07 ms to pick a place among 500 devices |
+| Idle device | none: a ping after 240 s of silence | about 23 KB of memory (an idle `/ws` stream: 21 KB) |
+| Every 100 stored pushes, and hourly | one transaction | 0.3 ms with 5,000 stored pushes |
+| Start | two queries | 6 ms for 10,000 channels |
+
+At the limit of 1,200 accepted pushes a minute, each signed and acknowledged by itself, that is about 1.2 s of CPU a minute, 2 % of one core. Measured with `tests/bench_autopush.py` on a development Mac with Python 3.11, with 500 devices, 10,000 channels and 5,000 stored pushes; a server is slower. `tests/test_load_gate.py` asserts the bounds with 500 connected devices and 10,000 channels. There is no new timer: the hourly pass runs with the existing cleanup.
+
 ## [2.0.1] - 2026-12-28
 
 ### Deploy notes
