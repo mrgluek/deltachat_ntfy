@@ -49,7 +49,7 @@ import collections
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger("ntfy_bot")
 logging.getLogger("aiohttp.websocket").setLevel(logging.ERROR)  # it logs what clients ask for
-VERSION = "2.1.0"
+VERSION = "2.2.0"
 # Attachments over 64 KB are not downloaded automatically. Not 1 byte: the core then also defers
 # every plain text message (commands, links) to a one-by-one "download later", which delays replies.
 DOWNLOAD_LIMIT = 65536
@@ -2088,110 +2088,7 @@ async def handle_index(request):
     if index_page_html_cache is not None:
         return web.Response(text=index_page_html_cache, content_type="text/html")
 
-    bot_url = database.get_config("bot_url") or "https://ntfy.gluek.info"
-    html = """<!DOCTYPE html>
-<html>
-<head>
-    <title>Delta Chat Ntfy Bot</title>
-    <link rel="icon" type="image/png" href="/favicon-96x96.png" sizes="96x96" />
-    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-    <link rel="shortcut icon" href="/favicon.ico" />
-    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
-    <meta name="apple-mobile-web-app-title" content="Ntfy Bot" />
-    <link rel="manifest" href="/site.webmanifest" />
-    <style>
-        body {
-            background-color: #22272e;
-            color: #adbac7;
-            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
-            margin: 0;
-            padding: 2rem;
-            display: flex;
-            flex-direction: column;
-            align-items: center;
-        }
-        .container {
-            background-color: #1c2128;
-            border-top: 5px solid #31958b;
-            border-radius: 4px;
-            padding: 2rem;
-            box-shadow: 0 8px 24px rgba(0,0,0,0.2);
-            max-width: 800px;
-            width: 100%;
-        }
-        .header {
-            display: flex;
-            align-items: center;
-            margin-bottom: 1rem;
-        }
-        .logo {
-            height: 2.5rem;
-            margin-right: 1rem;
-            border-radius: 4px;
-        }
-        h1 {
-            color: #adbac7;
-            margin: 0;
-            font-size: 1.5rem;
-        }
-        code {
-            background-color: #22272e;
-            padding: 0.2rem 0.4rem;
-            border-radius: 3px;
-            font-family: ui-monospace, SFMono-Regular, SF Mono, Menlo, Consolas, Liberation Mono, monospace;
-            font-size: 85%;
-        }
-        a {
-            color: #539bf5;
-            text-decoration: none;
-        }
-        a:hover {
-            text-decoration: underline;
-        }
-        .qr-wrapper {
-            margin-top: 1.5rem;
-            padding: 1rem;
-            background: #ffffff;
-            display: inline-block;
-            border-radius: 6px;
-        }
-        .qr-code {
-            background: transparent;
-            color: #000000;
-            padding: 0;
-            margin: 0;
-            font-family: "Courier New", Courier, monospace;
-            font-size: 10px;
-            line-height: 1;
-            letter-spacing: -0.1em;
-            word-spacing: 0;
-        }
-    </style>
-</head>
-<body>
-    <div class="container">
-        <div class="header">
-            <img src="/icon.png" alt="Logo" class="logo">
-            <h1>Delta Chat Ntfy Bot</h1>
-        </div>
-        <p>This server is running the <a href="https://github.com/mrgluek/deltachat_ntfy">Delta Chat Ntfy Bot</a>.<br>
-        <br>
-        <b>Quick start:</b><br>
-        <br>
-        1. Send POST requests to any topic (e.g. <code>test</code>) to send alert to all topic subscribers in Delta Chat:<br>
-        <br>
-        <code>curl -d "Hello from ntfy" SERVER_URL/test</code><br>
-        <br>
-        2. Check it live at: <a href="SERVER_URL/test">SERVER_URL/test</a><br>
-        <br>
-        More topics to try: 
-        <a href="SERVER_URL/stats">stats</a>, 
-        <a href="SERVER_URL/changelog">changelog</a>, 
-        <a href="SERVER_URL/announcements">announcements</a>
-        </p>
-"""
-    html = html.replace("SERVER_URL", html_escape(bot_url.rstrip('/')))
-    
+    qrdata = None
     if dc_bot_instance:
         try:
             accounts = dc_bot_instance.rpc.get_all_account_ids()
@@ -2203,35 +2100,318 @@ async def handle_index(request):
                         break
                 except:
                     pass
-            
+
             if active_accid:
                 # Use cached QR link if available, otherwise generate new one
                 qrdata = bot_qr_cache.get(active_accid)
                 if not qrdata:
                     qrdata = dc_bot_instance.rpc.get_chat_securejoin_qr_code(active_accid, None)
                     bot_qr_cache[active_accid] = qrdata
-                
-                if qrdata:
-                    html += f"""
-        <p>3. <a href="{qrdata}">Add this bot</a> to Delta Chat and send <code>/help</code> to see available commands:</p>
-"""
-                    if qrcode:
-                        qr = qrcode.QRCode(version=1, box_size=1, border=2)
-                        qr.add_data(qrdata)
-                        qr.make(fit=True)
-                        f = io.StringIO()
-                        qr.print_ascii(out=f)
-                        html += f'<div class="qr-wrapper"><pre class="qr-code">{f.getvalue()}</pre></div>'
         except Exception as e:
-            logger.error(f"handle_index: error rendering bot block: {e}")
-            html += f"<!-- Error: {e} -->"
-            
-    html += """
+            logger.error(f"handle_index: error reading the bot's invite link: {e}")
+
+    index_page_html_cache = _index_page(database.get_config("bot_url"), qrdata)
+    return web.Response(text=index_page_html_cache, content_type="text/html")
+
+
+def _qr_image(data):
+    """An <img> with the QR code of `data` as an inline SVG, or "" if it cannot be made."""
+    if not qrcode:
+        return ""
+    try:
+        from qrcode.image.svg import SvgPathImage
+        out = io.BytesIO()
+        qrcode.make(data, image_factory=SvgPathImage, border=4).save(out)
+    except Exception as e:
+        logger.error(f"handle_index: error making the QR code: {e}")
+        return ""
+    encoded = base64.b64encode(out.getvalue()).decode("ascii")
+    return (f'<img class="qr" width="300" height="300" src="data:image/svg+xml;base64,{encoded}" '
+            'alt="QR code to add this bot in Delta Chat">')
+
+
+def _t(en, ru):
+    """A piece of the home page in both languages; the page's CSS shows the chosen one."""
+    return f'<span class="en">{en}</span><span class="ru" lang="ru">{ru}</span>'
+
+
+def _push_section(public_url):
+    """How to use the push servers that are on. Needs the address set with /url: phones are given it."""
+    if not public_url:
+        return ""
+    address = html_escape(public_url.rstrip("/"))
+    parts = []
+    if UNIFIEDPUSH_ENABLED:
+        token = ("<li>" + _t(
+            "This server needs a token: in the ntfy app, add a user for this server with the token as the "
+            "password (any user name). Ask the server's owner for it.",
+            "Этому серверу нужен токен: в приложении ntfy добавьте пользователя для этого сервера и укажите токен "
+            "как пароль (имя пользователя любое). Токен спросите у владельца сервера.") + "</li>") if UP_TOKEN else ""
+        ntfy = '<a href="https://ntfy.sh">ntfy</a>'
+        parts.append(f"""
+        <h3>{_t("With the ntfy app", "Через приложение ntfy")}</h3>
+        <ol>
+            <li>{_t(f"Install the {ntfy} Android app and set its default server to",
+                    f"Установите приложение {ntfy} для Android и укажите в нём сервер по умолчанию:")}
+                <code>{address}</code></li>
+            {token}
+            <li>{_t("In the app that should receive pushes, choose ntfy as the UnifiedPush distributor. If it "
+                    "already used ntfy with another server, register it again.",
+                    "В приложении, которое должно получать уведомления, выберите ntfy как дистрибьютор UnifiedPush. "
+                    "Если оно уже работало через ntfy с другим сервером, зарегистрируйте его заново.")}</li>
+        </ol>""")
+    if ap_server is not None and autopush.origin(public_url) is not None:
+        entered = address + ("/?auth=&lt;token&gt;" if UP_TOKEN else "")
+        token = (" " + _t(
+            "This server needs a token: put it in place of <code>&lt;token&gt;</code> (ask the server's owner "
+            "for it). It stays visible in Sunup's settings.",
+            "Этому серверу нужен токен: подставьте его вместо <code>&lt;token&gt;</code> (спросите у владельца "
+            "сервера). Он будет виден в настройках Sunup.")) if UP_TOKEN else ""
+        sunup = '<a href="https://codeberg.org/Sunup/android">Sunup</a>'
+        parts.append(f"""
+        <h3>{_t("With Sunup (Web Push, no ntfy app)", "Через Sunup (Web Push, без приложения ntfy)")}</h3>
+        <ol>
+            <li>{_t(f"In {sunup}, change the push server to", f"В {sunup} смените push-сервер на")}
+                <code>{entered}</code>.{token}</li>
+            <li>{_t("In an app that uses UnifiedPush, choose Sunup as the distributor.",
+                    "В приложении с поддержкой UnifiedPush выберите Sunup как дистрибьютор.")}</li>
+        </ol>
+        <p class="warning">⚠️ {_t(
+            "The push server is one setting for all of Sunup: changing it moves all apps that use Sunup to the "
+            "new server.",
+            "Push-сервер в Sunup один на всех: после его смены на новый сервер переедут все приложения, "
+            "которые работают через Sunup.")}</p>""")
+    if not parts:
+        return ""
+    unifiedpush = '<a href="https://unifiedpush.org">UnifiedPush</a>'
+    return f"""
+        <h2>{_t("Push notifications", "Push-уведомления")}</h2>
+        <p>{_t(f"This server is also a push server for {unifiedpush}: apps on an Android phone that support it get "
+               "their push messages without Google services. These pushes go to the phone, not to Delta Chat.",
+               f"Этот сервер работает и как push-сервер {unifiedpush}: приложения на Android с его поддержкой "
+               "получают уведомления без сервисов Google. Эти уведомления приходят на телефон, а не в Delta Chat.")}</p>""" + "".join(parts)
+
+
+def _index_page(public_url, qrdata):
+    """The home page. `public_url` is the address set with /url (or None), `qrdata` the bot's invite link."""
+    url = html_escape((public_url or "https://ntfy.gluek.info").rstrip("/"))
+    add_bot = ""
+    if qrdata:
+        link = html_escape(qrdata)
+        image = _qr_image(qrdata)
+        if image:
+            image = f"""
+                <details>
+                    <summary>{_t("Show QR code (to scan from another device)",
+                                 "Показать QR-код (чтобы отсканировать с другого устройства)")}</summary>
+                    <a href="{link}">{image}</a>
+                </details>"""
+        add_bot = f"""
+            <li>{_t(f'<a href="{link}">Add this bot</a> to Delta Chat. Send it <code>/sub test</code> to subscribe '
+                    'to the topic <code>test</code>, or <code>/help</code> to see all commands.',
+                    f'<a href="{link}">Добавьте бота</a> в Delta Chat. Отправьте ему <code>/sub test</code>, чтобы '
+                    'подписаться на тему <code>test</code>, или <code>/help</code>, чтобы увидеть все команды.')}{image}
+            </li>"""
+    auth = (" " + _t("This server needs a token to publish: add <code>-H \"Authorization: Bearer &lt;token&gt;\"</code>.",
+                     "Для публикации на этом сервере нужен токен: добавьте "
+                     "<code>-H \"Authorization: Bearer &lt;token&gt;\"</code>.")
+            if AUTH_TOKEN else "")
+    return f"""<!DOCTYPE html>
+<html lang="en" data-l="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Delta Chat Ntfy Bot</title>
+    <script>
+        // Russian for Russian-language browsers unless the visitor picked a language.
+        (function () {{
+            var l = null;
+            try {{ l = localStorage.getItem("lang"); }} catch (e) {{}}
+            if (l !== "en" && l !== "ru") l = /^ru\\b/i.test(navigator.language || "") ? "ru" : "en";
+            document.documentElement.dataset.l = l;
+            document.documentElement.lang = l;
+        }})();
+    </script>
+    <link rel="icon" type="image/png" href="/favicon-96x96.png" sizes="96x96" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="shortcut icon" href="/favicon.ico" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+    <meta name="apple-mobile-web-app-title" content="Ntfy Bot" />
+    <link rel="manifest" href="/site.webmanifest" />
+    <style>
+        body {{
+            background-color: #22272e;
+            color: #adbac7;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+            line-height: 1.5;
+            margin: 0;
+            padding: 2rem;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+        }}
+        .container {{
+            box-sizing: border-box;
+            background-color: #1c2128;
+            border-top: 5px solid #31958b;
+            border-radius: 4px;
+            padding: 2rem;
+            box-shadow: 0 8px 24px rgba(0,0,0,0.2);
+            max-width: 800px;
+            width: 100%;
+            overflow-wrap: anywhere;
+        }}
+        html[data-l="en"] .ru,
+        html[data-l="ru"] .en {{ display: none; }}
+        .header {{
+            display: flex;
+            flex-wrap: wrap;
+            gap: 0.5rem 1rem;
+            align-items: center;
+            margin-bottom: 1rem;
+        }}
+        .brand {{
+            display: flex;
+            align-items: center;
+        }}
+        .meta {{
+            margin-left: auto;
+            font-size: 0.85rem;
+            color: #768390;
+            white-space: nowrap;
+        }}
+        .langs {{
+            display: flex;
+            gap: 0.4rem;
+        }}
+        .langs button {{
+            border: 1px solid #444c56;
+            border-radius: 6px;
+            background: none;
+            color: #768390;
+            font: inherit;
+            font-size: 0.85rem;
+            padding: 0.2rem 0.6rem;
+            cursor: pointer;
+        }}
+        html[data-l="en"] [data-set="en"],
+        html[data-l="ru"] [data-set="ru"] {{
+            color: #adbac7;
+            border-color: #adbac7;
+        }}
+        .logo {{
+            height: 2.5rem;
+            margin-right: 1rem;
+            border-radius: 4px;
+        }}
+        h1 {{
+            color: #adbac7;
+            margin: 0;
+            font-size: 1.5rem;
+        }}
+        h2 {{
+            font-size: 1.2rem;
+            margin: 2rem 0 0.5rem;
+        }}
+        h3 {{
+            font-size: 1rem;
+            margin: 1.25rem 0 0.5rem;
+        }}
+        ol {{
+            padding-left: 1.25rem;
+        }}
+        li {{
+            margin-bottom: 0.5rem;
+        }}
+        code {{
+            background-color: #22272e;
+            padding: 0.2rem 0.4rem;
+            border-radius: 3px;
+            font-family: ui-monospace, SFMono-Regular, SF Mono, Menlo, Consolas, Liberation Mono, monospace;
+            font-size: 85%;
+        }}
+        a {{
+            color: #539bf5;
+            text-decoration: none;
+        }}
+        a:hover {{
+            text-decoration: underline;
+        }}
+        summary {{
+            cursor: pointer;
+            color: #539bf5;
+            margin-top: 0.5rem;
+        }}
+        .qr {{
+            display: block;
+            max-width: 100%;
+            height: auto;
+            margin-top: 0.75rem;
+            background: #ffffff;
+            border-radius: 6px;
+        }}
+        .warning {{
+            border-left: 3px solid #f0883e;
+            padding-left: 0.75rem;
+        }}
+        @media (max-width: 600px) {{
+            body {{ padding: 0.75rem; }}
+            .container {{ padding: 1.25rem; }}
+            /* the switch stays top right, the source link gets its own line */
+            .langs {{ order: 2; margin-left: auto; }}
+            .meta {{ order: 3; flex-basis: 100%; margin-left: 0; }}
+        }}
+    </style>
+</head>
+<body>
+    <div class="container">
+        <div class="header">
+            <div class="brand">
+                <img src="/icon.png" alt="Logo" class="logo">
+                <h1>Delta Chat Ntfy Bot</h1>
+            </div>
+            <span class="meta"><a href="https://github.com/mrgluek/deltachat_ntfy">{_t("Source code", "Исходный код")}</a> · MIT</span>
+            <nav class="langs" aria-label="Language">
+                <button type="button" data-set="en">EN</button>
+                <button type="button" data-set="ru">RU</button>
+            </nav>
+        </div>
+        <p>{_t('Send notifications from your scripts and services to <a href="https://delta.chat">Delta Chat</a>. '
+               'The bot works like the backend of <a href="https://ntfy.sh">ntfy.sh</a>: an HTTP POST to a topic '
+               'reaches the Delta Chat users and groups subscribed to it.',
+               'Отправляйте уведомления из своих скриптов и сервисов в <a href="https://delta.chat/ru/">Delta Chat</a>. '
+               'Бот работает как сервер <a href="https://ntfy.sh">ntfy.sh</a>: HTTP POST в тему получают все '
+               'подписанные на неё пользователи и группы Delta Chat.')}</p>
+        <p>{_t("Each topic also has a web page with its history, new notifications in real time and a form to "
+               "publish from the browser.",
+               "У каждой темы есть веб-страница с историей, новыми уведомлениями в реальном времени и формой для "
+               "отправки из браузера.")}</p>
+
+        <h2>{_t("Quick start", "Быстрый старт")}</h2>
+        <ol>{add_bot}
+            <li>{_t("Send a notification to the topic:", "Отправьте уведомление в тему:")}<br>
+                <code>curl -d "Hello from ntfy" {url}/test</code>{auth}</li>
+            <li>{_t("See it live at", "Оно сразу появится на странице")} <a href="{url}/test">{url}/test</a></li>
+        </ol>
+        <p>{_t("More topics to try:", "Другие темы:")}
+        <a href="{url}/stats">stats</a>,
+        <a href="{url}/changelog">changelog</a>,
+        <a href="{url}/announcements">announcements</a></p>
+{_push_section(public_url)}
     </div>
+    <script>
+        document.querySelectorAll("[data-set]").forEach(function (b) {{
+            b.addEventListener("click", function () {{
+                var l = b.dataset.set;
+                document.documentElement.dataset.l = l;
+                document.documentElement.lang = l;
+                try {{ localStorage.setItem("lang", l); }} catch (e) {{}}
+            }});
+        }});
+    </script>
 </body>
 </html>"""
-    index_page_html_cache = html
-    return web.Response(text=html, content_type="text/html")
+
 
 def _topic_page_data(topic):
     """(bot url, newest 50 notifications of the topic): two reads, off the event loop."""
@@ -3689,6 +3869,7 @@ def on_start(bot, _args):
     setup_custom_command_parser(bot, ["ntfy"])
     dc_bot_instance = bot
     dc_outbox.start()  # from now on messages are queued and paced instead of sent inline
+    clear_index_cache()  # a page built before this has no invite link
     accounts = bot.rpc.get_all_account_ids()
     if accounts:
         dc_accid = accounts[0]
