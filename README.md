@@ -19,7 +19,7 @@ Start the bot. Add it to Delta Chat. Message the bot:
 - `/newchannel "Channel name" [topic]` to create a Delta Chat channel that receives a topic (private chat only)
 - `/ntfychannels` to list your channels with their topics and join links (private chat only)
 - `/ntfychanneldel <topic>` to delete a channel (its creator or the admin)
-- `/stats` to see the number of notifications received in the last 24 hours (the admin also sees the send queue, and in a private chat the UnifiedPush counts)
+- `/stats` to see the number of notifications received in the last 24 hours (the admin also sees the send queue, and in a private chat the UnifiedPush and Sunup counts)
 - `/transports` to show mail relays: relay used for sending, send queue, incoming status and storage (admin only)
 - `/addtransport` to add a backup mail relay (admin only)
 - `/rmtransport <addr>` to remove a mail relay (admin only)
@@ -88,6 +88,29 @@ How it works:
 All users of one homeserver share its limit: the homeserver sends every notification from its own address, and each request counts toward `UP_RATE_PER_IP` (300 a minute, together with other pushes from that address), also one for a topic that no phone has subscribed to, and its repetitions. Above it the homeserver gets 429 and tries again later. If many people on one homeserver use this bot, raise `UP_RATE_PER_IP`, and `UP_RATE_TOTAL` to at least four times that: one address alone gets a quarter of the total.
 
 While the bot restarts, phones reconnect by themselves. A push that arrives in those seconds gets an error from the reverse proxy and is delivered only if its sender tries again.
+
+### Sunup (Web Push without the ntfy app)
+
+With `AUTOPUSH_ENABLED=1` the bot is also a push server for [Sunup](https://codeberg.org/Sunup/android), a UnifiedPush distributor that speaks Mozilla's Autopush protocol instead of ntfy's. It uses the same address and port as ntfy. It is off by default and does not need `UNIFIEDPUSH_ENABLED`.
+
+On the server, set the public address of the bot with `/url` (`https://...`): the addresses given to apps start with it, and without it Sunup is refused. On the phone:
+
+1. In Sunup, change the push server to the address of the bot. Sunup says whether it worked and keeps the previous server if not. Apps that already use Sunup get new addresses by themselves.
+2. In an app that uses UnifiedPush, choose Sunup as the distributor.
+
+With `UP_TOKEN` set, enter the address with the token in it: `https://ntfy.gluek.info/?auth=<token>`. Sunup has no field for a password, so the token is visible in its settings, and a proxy that logs query strings would log it.
+
+How it works:
+
+- Sunup opens a WebSocket on `/` and registers one channel per app. App servers send Web Push (`POST /wpush/v1/<token>`, or `/wpush/v2/<token>` for an app that gave a VAPID key, up to 4,096 bytes, with `TTL` and `Content-Encoding: aes128gcm` or `aesgcm`). The body reaches the app unchanged; nothing is sent to Delta Chat. A push to a `v2` address needs a valid VAPID signature ([RFC 8292](https://www.rfc-editor.org/rfc/rfc8292)).
+- A push is kept until the phone acknowledges it, at most as long as its `TTL` says and never more than 24 hours, at most 100 per channel and 5,000 in total. `TTL: 0` is delivered only to a connected phone. A push with a `Topic` header replaces the stored one of the same topic.
+- Answers to app servers: `201` accepted, `410` no such subscription, `401` VAPID signature missing or wrong, `400` a missing or unknown header, `413` too large, `503` with `Retry-After: 60` over a limit, when the body comes too slowly or when the push cannot be stored. A temporary condition is never answered with a 4xx. Removing stored pushes (`DELETE` on the `Location` of a push) is not supported.
+- The bot is open to everyone, so it shares what it has. At most 500 devices are registered. When it is full, a new phone takes the place of one that is not connected, from the address that holds the most: first one that never had a push, then the one not seen for longest. That phone registers again when it comes back. A device not seen for 30 days is removed.
+- The bot stores SHA-256 hashes of the device ids and address tokens, the channel ids, a hash of each VAPID key, a keyed hash of the phone's address, and the pushes until they are acknowledged. It does not learn the names of the apps. The log shows registrations, connections and pushes with short hashes in place of ids, and never keys, contents, tokens or addresses (at most 120 such lines a minute).
+- Changing the address with `/url` removes all registrations, and the phones register again.
+- Switching `AUTOPUSH_ENABLED` off makes `/wpush/` answer `404`, which app servers may take as the end of the subscription. Before that, set the phones back to another push server.
+
+The Matrix gateway (above) also accepts the addresses of Sunup channels, except those with a VAPID key, which it cannot sign for.
 
 ### Sending notifications
 
@@ -211,11 +234,11 @@ Docker Compose passes every setting in this README to the container (`docker-com
 | `RATE_LIMIT_MAX` | HTTP publications per client IP per minute | `30` |
 | `TOPIC_RATE_MAX` | Publications per topic per minute, shared by HTTP, `/send` and quote replies | `60` |
 | `CHANNELS_MAX_PER_USER` | Channels one user can create with `/newchannel` (the admin has no limit); also at most 3 `/newchannel` per user per minute | `10` |
-| `MAX_STREAMS_PER_IP` | Open streams, JSON and WebSocket together, per client IP. Phones on one mobile network can share an address: raise it if many use the bot | `10` |
+| `MAX_STREAMS_PER_IP` | Open streams, JSON, WebSocket and Sunup together, per client IP. Phones on one mobile network can share an address: raise it if many use the bot | `10` |
 | `MAX_STREAMS_TOTAL` | Open streams across all clients | `500` |
 | `STREAM_KEEPALIVE_SECONDS` | Seconds between `keepalive` lines, or WebSocket pings, on a stream (at least 5; the ntfy app gives up after 77) | `45` |
 | `SUBSCRIBE_TOPICS_MAX` | Topics in one subscription request (more: 400) | `150` |
-| `UNIFIEDPUSH_ENABLED` | `1` turns UnifiedPush on (see above); the `UP_...` settings below have no effect without it | *(empty: off)* |
+| `UNIFIEDPUSH_ENABLED` | `1` turns UnifiedPush on (see above); the `UP_...` settings below have no effect unless this or `AUTOPUSH_ENABLED` is on | *(empty: off)* |
 | `UP_TOKEN` | When set, subscribing to push topics needs it: `Authorization: Bearer`, `X-Auth-Token`, `?auth=` or the password of Basic auth. Pushing never does | *(empty: open to everyone)* |
 | `UP_RATE_PER_IP` | Pushes per sending address per minute, refused ones included, separate from `RATE_LIMIT_MAX`. A Matrix homeserver is one address for all its users | `300` |
 | `UP_TOPIC_RATE_MAX` | Pushes per topic per minute | `60` |
@@ -226,6 +249,10 @@ Docker Compose passes every setting in this README to the container (`docker-com
 | `UP_TOPIC_TTL_DAYS` | A push topic expires when no phone has asked for it this long: pushes get 410, after twice the time 507 | `30` |
 | `UP_HISTORY_PER_TOPIC` | Stored pushes per topic (none is kept longer than 24 hours) | `100` |
 | `UP_HISTORY_MAX_ROWS` | Stored pushes in total; the topics with the most lose their oldest first | `5000` |
+| `AUTOPUSH_ENABLED` | `1` turns the server for Sunup on (see "Sunup"). It shares `UP_TOKEN`, `UP_RATE_PER_IP`, `UP_TOPIC_RATE_MAX` (here per channel), `UP_RATE_TOTAL`, `UP_NEW_TOPICS_PER_IP_DAY` (here new channels), `UP_TOPIC_TTL_DAYS` (here per device), `UP_HISTORY_PER_TOPIC` (here per channel) and `UP_HISTORY_MAX_ROWS` (counted apart from ntfy) | *(empty: off)* |
+| `AP_CLIENTS_MAX` | Registered Sunup devices | `500` |
+| `AP_CHANNELS_PER_CLIENT` | Apps registered by one device | `100` |
+| `AP_PING_SECONDS` | A Sunup device that was silent this long gets a ping, and is disconnected if it has not answered by the next check (30 to 3600) | `240` |
 | `OUTBOX_MAX_QUEUED` | Waiting notification jobs; HTTP fan-out exceeding this backlog returns 503 | `300` |
 | `OUTBOX_MAX_PER_SOURCE` | Waiting jobs of one publisher (client IP); a POST that would exceed it returns 503 | `100` |
 | `OUTBOX_MAX_PER_TOPIC` | Waiting jobs of one topic | `150` |
@@ -308,7 +335,7 @@ reverse_proxy ntfy_bot:8080 {
 }
 ```
 
-With nginx, keep `proxy_read_timeout` above `STREAM_KEEPALIVE_SECONDS` (the default of 60 seconds is enough) for `/<topic>/json`. The bot asks nginx not to buffer these responses (`X-Accel-Buffering: no`). WebSocket needs the upgrade headers in addition: `proxy_http_version 1.1; proxy_set_header Upgrade $http_upgrade; proxy_set_header Connection "upgrade";` for `/<topic>/ws`.
+With nginx, keep `proxy_read_timeout` above `STREAM_KEEPALIVE_SECONDS` (the default of 60 seconds is enough) for `/<topic>/json`. The bot asks nginx not to buffer these responses (`X-Accel-Buffering: no`). WebSocket needs the upgrade headers in addition: `proxy_http_version 1.1; proxy_set_header Upgrade $http_upgrade; proxy_set_header Connection "upgrade";` for `/<topic>/ws`, and for `/` with Sunup, where `proxy_read_timeout` must also be above `AP_PING_SECONDS` (Sunup pings every minute, but the bot waits that long before it pings).
 
 ## Running Tests
 

@@ -157,6 +157,44 @@ def init_db():
                 )
             ''')
 
+            # Web Push for Sunup (autopush.py): devices, their channels and the pushes that wait for them.
+            # A device id and an address token give the right to receive and to send: only hashes are stored.
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS ap_clients (
+                    uaid_hash TEXT PRIMARY KEY,
+                    created_at INTEGER,
+                    last_seen INTEGER,
+                    owner TEXT,
+                    pushed INTEGER NOT NULL DEFAULT 0
+                )
+            ''')
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS ap_channels (
+                    token_hash TEXT PRIMARY KEY,
+                    uaid_hash TEXT NOT NULL,
+                    channel_id TEXT NOT NULL,
+                    key_hash TEXT,
+                    created_at INTEGER,
+                    UNIQUE (uaid_hash, channel_id)
+                )
+            ''')
+            # AUTOINCREMENT: a connection reads on from the last row it got, so row numbers must not repeat
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS ap_messages (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    id TEXT UNIQUE NOT NULL,
+                    uaid_hash TEXT NOT NULL,
+                    channel_id TEXT NOT NULL,
+                    topic TEXT,
+                    data BLOB,
+                    encoding TEXT,
+                    expires_at INTEGER
+                )
+            ''')
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_ap_messages_device ON ap_messages(uaid_hash)')
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_ap_messages_channel ON ap_messages(uaid_hash, channel_id)')
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_ap_messages_expires ON ap_messages(expires_at)')
+
             # Transport statistics: track messages sent/received per relay address
             cursor.execute('''
                 CREATE TABLE IF NOT EXISTS transport_stats (
@@ -681,6 +719,98 @@ def get_pushes_last_24h() -> int:
                                 (int(time.time()) - 86400,)).fetchone()[0]
         finally:
             conn.close()
+
+# ---- Web Push for Sunup. Except for ap_load and ap_stored, each takes the connection of an ap_transaction ----
+
+def ap_transaction(operations) -> list:
+    """Runs `operations` (each called with the connection) in order, in one transaction; returns their results."""
+    with _lock:
+        conn = _connect()
+        try:
+            results = [operation(conn) for operation in operations]
+            conn.commit()
+            return results
+        finally:
+            conn.close()
+
+def ap_load() -> tuple[list, list]:
+    """Once at start: (devices as (uaid hash, last seen, owner, pushed),
+    channels as (token hash, uaid hash, channel id, key hash))."""
+    with _lock:
+        conn = _connect()
+        try:
+            return (conn.execute("SELECT uaid_hash, last_seen, owner, pushed FROM ap_clients").fetchall(),
+                    conn.execute("SELECT token_hash, uaid_hash, channel_id, key_hash FROM ap_channels").fetchall())
+        finally:
+            conn.close()
+
+def ap_stored() -> int:
+    """Pushes that wait for a device (for /stats)."""
+    with _lock:
+        conn = _connect()
+        try:
+            return conn.execute("SELECT COUNT(*) FROM ap_messages WHERE expires_at > ?",
+                                (int(time.time()),)).fetchone()[0]
+        finally:
+            conn.close()
+
+def ap_save_channel(conn, uaid_hash, owner, channel_id, token_hash, key_hash):
+    """Adds a channel, replacing the address it had, and its device if that is new."""
+    now = int(time.time())
+    conn.execute("INSERT INTO ap_clients (uaid_hash, created_at, last_seen, owner) VALUES (?, ?, ?, ?) "
+                 "ON CONFLICT(uaid_hash) DO UPDATE SET last_seen = excluded.last_seen, owner = excluded.owner",
+                 (uaid_hash, now, now, owner))
+    conn.execute("INSERT OR REPLACE INTO ap_channels (token_hash, uaid_hash, channel_id, key_hash, created_at) "
+                 "VALUES (?, ?, ?, ?, ?)", (token_hash, uaid_hash, channel_id, key_hash, now))
+
+def ap_delete_channel(conn, uaid_hash, channel_id):
+    for table in ("ap_channels", "ap_messages"):
+        conn.execute(f"DELETE FROM {table} WHERE uaid_hash = ? AND channel_id = ?", (uaid_hash, channel_id))
+
+def ap_delete_clients(conn, uaid_hashes):
+    for table in ("ap_clients", "ap_channels", "ap_messages"):
+        conn.executemany(f"DELETE FROM {table} WHERE uaid_hash = ?", [(value,) for value in uaid_hashes])
+
+def ap_clear(conn):
+    for table in ("ap_clients", "ap_channels", "ap_messages"):
+        conn.execute(f"DELETE FROM {table}")
+
+def ap_save_seen(conn, rows):
+    """`rows`: (last seen, owner, uaid hash)."""
+    conn.executemany("UPDATE ap_clients SET last_seen = ?, owner = ? WHERE uaid_hash = ?", rows)
+
+def ap_store(conn, uaid_hash, channel_id, message_id, topic, data, encoding, expires_at, keep):
+    """Stores a push, instead of the one of the same topic if there is one, and keeps the newest `keep` of its
+    channel."""
+    if topic is not None:
+        conn.execute("DELETE FROM ap_messages WHERE uaid_hash = ? AND channel_id = ? AND topic = ?",
+                     (uaid_hash, channel_id, topic))
+    conn.execute("INSERT INTO ap_messages (id, uaid_hash, channel_id, topic, data, encoding, expires_at) "
+                 "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                 (message_id, uaid_hash, channel_id, topic, data, encoding, expires_at))
+    conn.execute("DELETE FROM ap_messages WHERE uaid_hash = ? AND channel_id = ? AND seq <= "
+                 "(SELECT seq FROM ap_messages WHERE uaid_hash = ? AND channel_id = ? "
+                 "ORDER BY seq DESC LIMIT 1 OFFSET ?)", (uaid_hash, channel_id, uaid_hash, channel_id, keep))
+    conn.execute("UPDATE ap_clients SET pushed = 1 WHERE uaid_hash = ? AND pushed = 0", (uaid_hash,))
+
+def ap_remove(conn, uaid_hash, message_id):
+    """The device has acknowledged a push."""
+    conn.execute("DELETE FROM ap_messages WHERE id = ? AND uaid_hash = ?", (message_id, uaid_hash))
+
+def ap_pending(conn, uaid_hash, after, limit) -> list:
+    """The next pushes of a device after row `after`, oldest first: (row, id, channel id, data, encoding)."""
+    return conn.execute("SELECT seq, id, channel_id, data, encoding FROM ap_messages "
+                        "WHERE uaid_hash = ? AND seq > ? AND expires_at > ? ORDER BY seq LIMIT ?",
+                        (uaid_hash, after, int(time.time()), limit)).fetchall()
+
+def ap_trim(conn, total):
+    """Drops expired pushes, and above `total` the oldest of the devices that have the most."""
+    conn.execute("DELETE FROM ap_messages WHERE expires_at <= ?", (int(time.time()),))
+    excess = conn.execute("SELECT COUNT(*) FROM ap_messages").fetchone()[0] - total
+    if excess > 0:
+        conn.execute("DELETE FROM ap_messages WHERE seq IN (SELECT seq FROM (SELECT seq, ROW_NUMBER() OVER "
+                     "(PARTITION BY uaid_hash ORDER BY seq DESC) AS depth FROM ap_messages) "
+                     "ORDER BY depth DESC, seq LIMIT ?)", (excess,))
 
 def get_notifications_last_24h() -> int:
     """Get the number of notifications received in the last 24 hours (without UnifiedPush messages)."""

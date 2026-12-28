@@ -15,11 +15,12 @@ import os
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ.setdefault("DB_PATH", "test_ntfy_loadgate.db")
 
+import autopush
 import bot
 import database
 import loadgate
@@ -395,6 +396,195 @@ class TestFiveHundredConnections(OverWebSocket, HttpCase):
             await self.until(lambda: not bot.listeners and not server.handler.connections, seconds=20)
         self.assertLessEqual(most, bot.STREAM_QUEUE_MAX_BYTES)
         self.assertEqual(bot._stream_total, 0)
+
+
+class TestWebPushLoad(HttpCase):
+    """Web Push for Sunup at its caps: 500 devices (MAX_STREAMS_TOTAL, AP_CLIENTS_MAX) with 10,000 channels."""
+
+    settings = {"AUTOPUSH_ENABLED": True, "ap_server": None, "ap_counts": None, "_public_url_cache": (0.0, None)}
+    DEVICES, CHANNELS = 500, 20
+
+    async def asyncSetUp(self):
+        import resource
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if soft != resource.RLIM_INFINITY and soft < 4096:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (4096 if hard == resource.RLIM_INFINITY else min(4096, hard), hard))
+            self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, (soft, hard))
+        await super().asyncSetUp()
+        database.set_config("bot_url", "https://push.example.org")
+        now = int(time.time())
+        conn = database._connect()
+        try:
+            conn.executemany("INSERT INTO ap_clients (uaid_hash, created_at, last_seen, owner) VALUES (?, ?, ?, ?)",
+                             [(autopush.digest(self.uaid(i)), now, now, f"owner{i // 10}") for i in range(self.DEVICES)])
+            conn.executemany("INSERT INTO ap_channels VALUES (?, ?, ?, NULL, ?)",
+                             [(autopush.digest(self.token(i, c)), autopush.digest(self.uaid(i)), f"app{c}", now)
+                              for i in range(self.DEVICES) for c in range(self.CHANNELS)])
+            conn.commit()
+        finally:
+            conn.close()
+        bot.load_autopush()
+        self.server = bot.ap_server
+        self.sockets, self.readers = [], []
+        await self.server.lane.flush()
+        self.connects, real = 0, database._connect
+
+        def counting(*a, **k):
+            self.connects += 1
+            return real(*a, **k)
+        self.start(patch.object(database, "_connect", counting))
+        self.rpc = MagicMock()
+        self.start(patch.object(bot, "dc_bot_instance", self.rpc))
+        self.addAsyncCleanup(self.close_all)
+
+    async def close_all(self):
+        for reader in self.readers:
+            reader.cancel()
+        await asyncio.gather(*self.readers, return_exceptions=True)
+        await asyncio.gather(*(ws.close() for ws in self.sockets))
+        await self.until(lambda: not self.server.connections, 10)
+        await self.server.lane.flush()
+
+    def uaid(self, i):
+        return f"{i:032x}"
+
+    def token(self, device, channel=0):
+        return f"token-{device}-{channel}"
+
+    async def connect(self, i):
+        """A known device; returns the socket after the answer to its hello."""
+        ws = await self.client.ws_connect("/", headers={"X-Forwarded-For": f"198.51.{i // 250}.{i % 250 + 1}"})
+        self.sockets.append(ws)
+        await ws.send_str('{"messageType":"hello","uaid":"%s"}' % self.uaid(i))
+        self.assertEqual((await ws.receive_json(timeout=10))["uaid"], self.uaid(i))
+        return ws
+
+    async def connect_all(self, count):
+        sockets = [await self.connect(i) for i in range(count)]
+        await self.server.lane.flush()
+        return sockets
+
+    def read_all(self, sockets, got):
+        async def read(ws):
+            async for message in ws:
+                got.append(message.data)
+        self.readers += [asyncio.ensure_future(read(ws)) for ws in sockets]
+
+    def push(self, device, channel=0, ttl="60"):
+        sender = f"203.0.{device // 250}.{device % 250 + 1}"
+        return self.client.post(f"/wpush/v1/{self.token(device, channel)}", data=b"x" * 3000,
+                                headers={"TTL": ttl, "Content-Encoding": "aes128gcm", "X-Forwarded-For": sender})
+
+    def counted(self, *names):
+        """Counts the calls of database functions by name."""
+        mocks = {}
+        for name in names:
+            p = patch.object(database, name, wraps=getattr(database, name))
+            mocks[name] = p.start()
+            self.addCleanup(p.stop)
+        return mocks
+
+    WRITES = ("ap_save_channel", "ap_delete_channel", "ap_delete_clients", "ap_save_seen", "ap_store", "ap_remove")
+
+    async def test_500_devices_reconnecting_cost_one_query_each_and_no_write(self):
+        calls = self.counted("ap_pending", *self.WRITES)
+        await self.connect_all(self.DEVICES)
+        self.assertEqual(calls["ap_pending"].call_count, self.DEVICES)
+        self.assertEqual(sum(calls[name].call_count for name in self.WRITES), 0)
+        self.assertLessEqual(self.connects, self.DEVICES + 2)  # the flush here and one read of the address
+        self.assertEqual(self.rpc.mock_calls, [])
+
+    async def test_a_push_with_500_connections_and_10000_channels_is_one_transaction(self):
+        sockets = await self.connect_all(self.DEVICES)
+        self.assertEqual(len(self.server.channels), 10000)
+        self.connects = 0
+        self.assertEqual((await self.push(499, 19)).status, 201)
+        self.assertEqual((await sockets[499].receive_json(timeout=5))["channelID"], "app19")
+        self.assertEqual((self.connects, self.rpc.mock_calls), (1, []))
+        self.connects = 0
+        refused = await asyncio.gather(*(self.client.post("/wpush/v1/nothing", data=b"x",
+                                                          headers={"TTL": "0"}) for _ in range(100)))
+        self.assertEqual(({r.status for r in refused}, self.connects), ({410}, 0))
+        self.assertEqual((await self.push(1, ttl="0")).status, 201)
+        self.assertEqual(self.connects, 0)
+
+    async def test_idle_devices_do_not_touch_the_database(self):
+        self.server.ping_seconds = 0.5
+        got = []
+        for i in range(self.DEVICES):
+            self.read_all([await self.connect(i)], got)  # reading at once, so that pings are answered
+        await self.server.lane.flush()
+        self.connects = 0
+        await asyncio.sleep(1.6)  # three keepalive checks
+        self.assertEqual((self.connects, len(self.server.connections), self.rpc.mock_calls), (0, self.DEVICES, []))
+
+    async def test_200_acks_in_a_second_are_at_most_two_transactions(self):
+        sockets = await self.connect_all(20)
+        pushes = await asyncio.gather(*(self.push(i, c) for i in range(20) for c in range(10)))
+        self.assertEqual({r.status for r in pushes}, {201})
+        messages = [(ws, await ws.receive_json(timeout=5)) for ws in sockets for _ in range(10)]
+        self.connects = 0
+        calls = self.counted("ap_remove")
+        for ws, message in messages:
+            await ws.send_json({"messageType": "ack", "updates": [
+                {"channelID": message["channelID"], "version": message["version"]}]})
+        await self.until(lambda: calls["ap_remove"].call_count == 200, 5)
+        self.assertLessEqual(self.connects, 2)
+
+    async def test_20_registrations_in_a_row_are_at_most_three_transactions(self):
+        ws = await self.connect(0)
+        await self.server.lane.flush()
+        self.connects = 0
+        for i in range(20):
+            await ws.send_str('{"messageType":"register","channelID":"new%d"}' % i)
+        self.assertEqual([(await ws.receive_json(timeout=5))["channelID"] for _ in range(20)],
+                         [f"new{i}" for i in range(20)])
+        self.assertLessEqual(self.connects, 3)
+
+    async def test_a_backlog_is_held_one_batch_per_connection(self):
+        conn = database._connect()
+        try:
+            conn.executemany(
+                "INSERT INTO ap_messages (id, uaid_hash, channel_id, data, encoding, expires_at) "
+                "VALUES (?, ?, 'app0', ?, 'aes128gcm', ?)",
+                [(f"m{i}", autopush.digest(self.uaid(i % 20)), b"x" * 3000, int(time.time()) + 600)
+                 for i in range(2000)])
+            conn.commit()
+        finally:
+            conn.close()
+        self.connects = 0
+        sockets = await self.connect_all(20)
+        for ws in sockets:
+            for _ in range(autopush.BATCH):
+                await ws.receive_json(timeout=5)
+        self.assertEqual({(len(c.batch), len(c.sent), len(c.queue)) for c in self.server.connections},
+                         {(autopush.BATCH, autopush.BATCH, 0)})
+        self.assertLessEqual(self.connects, 20 + 2)
+
+    async def test_the_hourly_pass_and_making_room_are_one_transaction(self):
+        for device in self.server.devices.values():
+            device.saved -= 7 * 3600
+        self.connects = 0
+        self.server.housekeeping()
+        await self.server.lane.flush()
+        self.assertLessEqual(self.connects, 2)  # the pass and the flush here
+        ws = await self.connect(0)
+        for device in list(self.server.devices.values()):
+            device.owner = "heavy"
+        self.server.devices.pop(autopush.digest(self.uaid(0))).connection = None  # a newcomer in its place
+        connection = next(iter(self.server.connections))
+        connection.device = autopush.Device("newcomer", int(time.time()), "someone")
+        connection.device.connection = connection
+        self.server.clients_max = len(self.server.devices)
+        await self.server.lane.flush()
+        self.connects = 0
+        with patch.object(self.server, "_victim", wraps=self.server._victim) as victim:
+            started = time.process_time()
+            await ws.send_str('{"messageType":"register","channelID":"first"}')
+            self.assertEqual((await ws.receive_json(timeout=5))["status"], 200)
+            self.assertLess(time.process_time() - started, 0.2)
+        self.assertEqual((victim.call_count, self.connects), (1, 1))
+        self.assertEqual(len(self.server.devices), self.server.clients_max)
 
 
 class TestOutboxLoad(unittest.TestCase):
