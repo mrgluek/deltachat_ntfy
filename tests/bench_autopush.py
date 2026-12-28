@@ -38,8 +38,8 @@ def fill():
     conn.executemany("INSERT INTO ap_channels VALUES (?, ?, ?, NULL, ?)",
                      [(autopush.digest(f"t{i}-{c}"), autopush.digest(f"{i:032x}"), f"app{c}", now)
                       for i in range(DEVICES) for c in range(CHANNELS)])
-    conn.executemany("INSERT INTO ap_messages (id, uaid_hash, channel_id, data, encoding, expires_at) "
-                     "VALUES (?, ?, 'app0', ?, 'aes128gcm', ?)",
+    conn.executemany("INSERT INTO ap_messages (id, uaid_hash, channel_id, data, headers, expires_at) "
+                     "VALUES (?, ?, 'app0', ?, '{\"encoding\": \"aes128gcm\"}', ?)",
                      [(f"m{i}", autopush.digest(f"{i % DEVICES:032x}"), b"x" * 3000, now + 3600) for i in range(5000)])
     conn.commit()
     conn.close()
@@ -60,7 +60,7 @@ def cpu():
 
     def store(i):
         database.ap_transaction([lambda c: database.ap_store(c, device, "app1", f"n{i}", None, b"x" * 3000,
-                                                             "aes128gcm", int(time.time()) + 60, 100)])
+                                                             '{"encoding": "aes128gcm"}', int(time.time()) + 60, 100)])
 
     def remove(count, i):
         database.ap_transaction([op(lambda j, c: database.ap_remove(c, device, f"n{j}"), i * count + j)

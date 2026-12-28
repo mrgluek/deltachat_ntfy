@@ -130,6 +130,8 @@ AP_CHANNELS_PER_CLIENT = _env_int("AP_CHANNELS_PER_CLIENT", 100)  # apps on one 
 # Open connections of Sunup devices, counted apart from the streams: neither can use up the other's
 AP_CONNECTIONS_MAX = _env_int("AP_CONNECTIONS_MAX", 500)
 AP_CONNECTIONS_PER_IP = _env_int("AP_CONNECTIONS_PER_IP", 10)
+# IPv6: an address above is one /64, and one site has many of them. All of a /48 together get this many times it
+AP_CONNECTIONS_SITE_FACTOR = 5
 # A device silent this long gets a ping. Capped: a device's own pings count towards a limit per interval
 AP_PING_SECONDS = min(3600, max(30, _env_int("AP_PING_SECONDS", 240)))
 
@@ -1658,7 +1660,7 @@ async def _matrix_to_webpush(token, pushkey, source, raw):
     if not _charge_push(source, f"ap:{autopush.digest(token)}"):
         return _refuse_webpush("limited", 429, "Push rate limit exceeded")
     try:
-        _, outcome = await ap_server.push(channel, raw, "aes128gcm", autopush.MAX_TTL)
+        _, outcome = await ap_server.push(channel, raw, autopush.notification_headers("aes128gcm"), autopush.MAX_TTL)
     except Exception as e:
         logger.error("Web Push: a Matrix notification was not stored (%s)", type(e).__name__)
         return web.Response(status=503, text="The push could not be stored", headers={"Retry-After": "60"})
@@ -1741,7 +1743,8 @@ def up_status():
 ap_server = None  # an autopush.Server when AUTOPUSH_ENABLED, made by the web server's thread
 ap_counts = DayCounter()
 ap_parked = False  # switched off while devices are registered: their pushes are refused for now, not for good
-ap_slots = collections.Counter()  # client address -> open Sunup connections; None: all. Event loop only.
+# client address, ("site", IPv6 /48) or None for all -> open Sunup connections. Event loop only.
+ap_slots = collections.Counter()
 
 
 def load_autopush():
@@ -1809,11 +1812,13 @@ async def handle_autopush_socket(request):
     if not socket.can_prepare(request):
         return refused(400, "Not a WebSocket request")
     ip = _ip_bucket(get_client_ip(request))
-    if ap_slots[None] >= AP_CONNECTIONS_MAX or ap_slots[ip] >= AP_CONNECTIONS_PER_IP:
+    site = ("site", _up_source(ip)) if ":" in ip else None
+    if (ap_slots[None] >= AP_CONNECTIONS_MAX or ap_slots[ip] >= AP_CONNECTIONS_PER_IP
+            or site and ap_slots[site] >= AP_CONNECTIONS_SITE_FACTOR * AP_CONNECTIONS_PER_IP):
         return refused(429, "Too many open connections", "30")
-    ap_slots[ip] += 1
-    ap_slots[None] += 1
-    held = [ip, None]
+    held = [ip, None] + ([site] if site else [])
+    for key in held:
+        ap_slots[key] += 1
 
     def release():  # once, whether the connection ends or a newer one of the device replaces it
         while held:
@@ -1889,8 +1894,10 @@ async def handle_webpush_post(request):
     if not _charge_push(source, f"ap:{autopush.digest(token)}"):
         return _refuse_webpush("limited", 503, "Push rate limit exceeded")
     ttl = min(int(ttl), autopush.MAX_TTL)
+    headers = autopush.notification_headers(encoding or "aes128gcm", request.headers.get("Encryption", ""),
+                                            request.headers.get("Crypto-Key", ""))
     try:
-        message_id, outcome = await ap_server.push(channel, raw, encoding or "aes128gcm", ttl, topic)
+        message_id, outcome = await ap_server.push(channel, raw, headers, ttl, topic)
     except Exception as e:
         logger.error("Web Push: a push was not stored (%s)", type(e).__name__)
         return _refuse_webpush("limited", 503, "The push could not be stored")

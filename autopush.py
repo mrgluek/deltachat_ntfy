@@ -47,6 +47,9 @@ NOISE_MAX = 100  # messages without a use between two keepalive checks
 SEEN_SAVE_SECONDS = 6 * 3600  # "last seen" is written at most this often per device
 EVICT_AFTER = 86400  # in a full registry a device that had a push is kept for this long after it was seen
 UNUSED_EVICT_AFTER = 3600  # one that never had a push, for this long
+# A recent push keeps a device only while its address holds at most this many: more phones than a household or
+# a small server's users behind one mobile address have, and a small part of the registry
+KEPT_PER_OWNER = 20
 DEFER_SECONDS = 1.0  # writes nobody waits for are gathered this long
 TRIM_EVERY = 100  # stored pushes between two checks of the total
 NEW_OWNERS_MAX = 10000
@@ -158,6 +161,23 @@ def vapid_problem(authorization: str, crypto_key: str, key_hash: str, audience: 
     if expires > now + 86400 + 60:
         return "valid for more than a day"
     return None
+
+
+# ---- notification headers ----
+
+def notification_headers(encoding: str, encryption: str = "", crypto_key: str = "") -> dict:
+    """The `headers` of a notification, as Mozilla's server sends them. aes128gcm carries everything in the body;
+    the older aesgcm needs the Encryption and Crypto-Key headers too. Of Crypto-Key the sender's VAPID key is
+    left out. A value that is not plain text, or is too long, is left out."""
+    headers = {"encoding": encoding}
+    if encoding == "aesgcm":
+        parts = (part.strip() for part in re.split(r"[;,]", crypto_key))
+        crypto_key = ";".join(part for part in parts if part and not part.startswith("p256ecdsa="))
+        for name, value in (("encryption", encryption), ("crypto_key", crypto_key)):
+            value = re.sub(r"([0-9A-Za-z_-]+)=+([,;]|$)", r"\1\2", value.replace('"', ""))  # no base64 padding
+            if re.fullmatch(r"[\x20-\x7e]{1,512}", value):
+                headers[name] = value
+    return headers
 
 
 # ---- logging, the database queue ----
@@ -317,13 +337,13 @@ class Connection:
         finally:
             self.writer = None
 
-    def deliver(self, message_id, channel_id, data, encoding, stored):
+    def deliver(self, message_id, channel_id, data, headers, stored):
         self.sent[message_id] = stored
         while len(self.sent) > SENT_MAX:
             self.sent.popitem(last=False)
         # Sunup drops a notification without `data` or `headers`
         self.post({"messageType": "notification", "channelID": channel_id, "version": message_id,
-                   "data": _b64encode(data), "headers": {"encoding": encoding}})
+                   "data": _b64encode(data), "headers": headers})
 
     def abort(self, reason):
         """Drops the connection without a close message: Sunup does not react to one."""
@@ -414,7 +434,7 @@ class Server:
     def lookup(self, token: str) -> Channel | None:
         return self.channels.get(digest(token))
 
-    async def push(self, channel: Channel, data: bytes, encoding: str, ttl: int, topic: str | None = None):
+    async def push(self, channel: Channel, data: bytes, headers: dict, ttl: int, topic: str | None = None):
         """Takes a push for a channel: stored until the device acknowledges it or `ttl` passes, and sent if
         the device is connected. Returns (message id, "sent", "stored" or "dropped"). One transaction, none
         for TTL 0. Raises if it cannot be stored."""
@@ -425,7 +445,7 @@ class Server:
             connection = device.connection
             if connection is None or connection.closed is not None:
                 return message_id, "dropped"
-            connection.deliver(message_id, channel.id, data, encoding, False)
+            connection.deliver(message_id, channel.id, data, headers, False)
             return message_id, "sent"
         future = asyncio.get_running_loop().create_future()
 
@@ -435,7 +455,7 @@ class Server:
             # In the order of the queue: a load of stored pushes that ran after this one has already got it
             if (error is None and connection is not None and connection.closed is None
                     and not connection.catching_up and channel.id in device.channels):
-                connection.deliver(message_id, channel.id, data, encoding, True)
+                connection.deliver(message_id, channel.id, data, headers, True)
                 outcome = "sent"
             if not future.done():
                 if error is None:
@@ -443,7 +463,7 @@ class Server:
                 else:
                     future.set_exception(RuntimeError("push not stored"))
 
-        self.lane.submit(_op(database.ap_store, device.hash, channel.id, message_id, topic, data, encoding,
+        self.lane.submit(_op(database.ap_store, device.hash, channel.id, message_id, topic, data, json.dumps(headers),
                              int(time.time()) + ttl, self.per_channel), done)
         self.stored_since_trim += 1
         if self.stored_since_trim >= TRIM_EVERY:
@@ -609,10 +629,10 @@ class Server:
             connection.abort("database error")
         if connection.closed is not None or connection.device.connection is not connection:
             return
-        for row, message_id, channel_id, data, encoding in rows:
+        for row, message_id, channel_id, data, headers in rows:
             connection.cursor = row
             connection.batch.add(message_id)
-            connection.deliver(message_id, channel_id, data, encoding, True)
+            connection.deliver(message_id, channel_id, data, json.loads(headers), True)
         connection.catching_up = len(rows) == BATCH
         if rows:
             self.log("%s sending %d stored pushes%s", connection.name, len(rows),
@@ -620,16 +640,20 @@ class Server:
 
     def _victim(self, owner):
         """The device that makes room for a new one of `owner`, or None. Never a connected one, nor one that had
-        a push and was seen within a day: strangers cannot push a phone in use out. Of the rest: one of the
-        owner that holds the most, while that is more than `owner` would then have; else one that nothing keeps
-        (it had a push, or never had one and was not seen for an hour). Those that never had a push go first.
-        One pass over the registry."""
+        a push and was seen within a day while its address holds at most KEPT_PER_OWNER devices. Of the rest:
+        one of the address that holds the most, while that is more than `owner` would then have; else one that
+        nothing keeps (it had a push, or never had one and was not seen for an hour). Those that never had a push
+        go first.
+
+        Runs once for a registration that needs a place in a full registry (an address has at most `new_per_day`
+        registrations a day): two passes in memory over at most `clients_max` devices."""
         now = time.time()
+        held = collections.Counter(d.owner for d in self.devices.values())
         idle = [d for d in self.devices.values()
-                if d.connection is None and not (d.pushed and d.seen >= now - EVICT_AFTER)]
+                if d.connection is None
+                and not (d.pushed and d.seen >= now - EVICT_AFTER and held[d.owner] <= KEPT_PER_OWNER)]
         if not idle:
             return None
-        held = collections.Counter(d.owner for d in self.devices.values())
         heaviest = max(idle, key=lambda d: (held[d.owner], not d.pushed, -d.seen))
         if held[heaviest.owner] > held[owner] + 1:
             return heaviest

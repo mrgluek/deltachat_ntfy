@@ -545,8 +545,8 @@ class TestWebPushLoad(HttpCase):
         conn = database._connect()
         try:
             conn.executemany(
-                "INSERT INTO ap_messages (id, uaid_hash, channel_id, data, encoding, expires_at) "
-                "VALUES (?, ?, 'app0', ?, 'aes128gcm', ?)",
+                "INSERT INTO ap_messages (id, uaid_hash, channel_id, data, headers, expires_at) "
+                "VALUES (?, ?, 'app0', ?, '{\"encoding\": \"aes128gcm\"}', ?)",
                 [(f"m{i}", autopush.digest(self.uaid(i % 20)), b"x" * 3000, int(time.time()) + 600)
                  for i in range(2000)])
             conn.commit()
@@ -570,7 +570,7 @@ class TestWebPushLoad(HttpCase):
         self.assertLessEqual(self.connects, 2)  # the pass and the flush here
         ws = await self.connect(0)
         for device in list(self.server.devices.values()):
-            device.owner = "heavy"
+            device.owner, device.pushed = "heavy", True
         self.server.devices.pop(autopush.digest(self.uaid(0))).connection = None  # a newcomer in its place
         connection = next(iter(self.server.connections))
         connection.device = autopush.Device("newcomer", int(time.time()), "someone")

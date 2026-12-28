@@ -187,7 +187,7 @@ def init_db():
                     channel_id TEXT NOT NULL,
                     topic TEXT,
                     data BLOB,
-                    encoding TEXT,
+                    headers TEXT,
                     expires_at INTEGER
                 )
             ''')
@@ -807,15 +807,15 @@ def ap_save_seen(conn, rows):
     """`rows`: (last seen, owner, uaid hash)."""
     conn.executemany("UPDATE ap_clients SET last_seen = ?, owner = ? WHERE uaid_hash = ?", rows)
 
-def ap_store(conn, uaid_hash, channel_id, message_id, topic, data, encoding, expires_at, keep):
+def ap_store(conn, uaid_hash, channel_id, message_id, topic, data, headers, expires_at, keep):
     """Stores a push, instead of the one of the same topic if there is one, and keeps the newest `keep` of its
     channel."""
     if topic is not None:
         conn.execute("DELETE FROM ap_messages WHERE uaid_hash = ? AND channel_id = ? AND topic = ?",
                      (uaid_hash, channel_id, topic))
-    conn.execute("INSERT INTO ap_messages (id, uaid_hash, channel_id, topic, data, encoding, expires_at) "
+    conn.execute("INSERT INTO ap_messages (id, uaid_hash, channel_id, topic, data, headers, expires_at) "
                  "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                 (message_id, uaid_hash, channel_id, topic, data, encoding, expires_at))
+                 (message_id, uaid_hash, channel_id, topic, data, headers, expires_at))
     conn.execute("DELETE FROM ap_messages WHERE uaid_hash = ? AND channel_id = ? AND seq <= "
                  "(SELECT seq FROM ap_messages WHERE uaid_hash = ? AND channel_id = ? "
                  "ORDER BY seq DESC LIMIT 1 OFFSET ?)", (uaid_hash, channel_id, uaid_hash, channel_id, keep))
@@ -826,8 +826,8 @@ def ap_remove(conn, uaid_hash, message_id):
     conn.execute("DELETE FROM ap_messages WHERE id = ? AND uaid_hash = ?", (message_id, uaid_hash))
 
 def ap_pending(conn, uaid_hash, after, limit) -> list:
-    """The next pushes of a device after row `after`, oldest first: (row, id, channel id, data, encoding)."""
-    return conn.execute("SELECT seq, id, channel_id, data, encoding FROM ap_messages "
+    """The next pushes of a device after row `after`, oldest first: (row, id, channel id, data, headers)."""
+    return conn.execute("SELECT seq, id, channel_id, data, headers FROM ap_messages "
                         "WHERE uaid_hash = ? AND seq > ? AND expires_at > ? ORDER BY seq LIMIT ?",
                         (uaid_hash, after, int(time.time()), limit)).fetchall()
 

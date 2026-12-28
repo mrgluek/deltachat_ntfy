@@ -19,7 +19,7 @@ Web Push for Sunup, a UnifiedPush distributor that speaks Mozilla's Autopush pro
 
 ### Added
 - With `AUTOPUSH_ENABLED=1`, on the same address and port as ntfy: the Autopush WebSocket on `GET /` and Web Push on `POST /wpush/v1/<token>` and `/wpush/v2/<token>`, with VAPID ([RFC 8292](https://www.rfc-editor.org/rfc/rfc8292)) for apps that give a key. See README, "Sunup".
-- Limits like those of the ntfy UnifiedPush side, with the same settings and shared counts for pushes; `UP_TOKEN` as `?auth=` in the address entered in Sunup. Connected devices are counted apart from the streams. New: `AP_CLIENTS_MAX`, `AP_CHANNELS_PER_CLIENT`, `AP_CONNECTIONS_MAX`, `AP_CONNECTIONS_PER_IP`, `AP_PING_SECONDS`.
+- Limits like those of the ntfy UnifiedPush side, with the same settings and shared counts for pushes; `UP_TOKEN` as `?auth=` in the address entered in Sunup. Connected devices are counted apart from the streams, IPv6 ones per /64 and per /48. In a full registry a recent push keeps a device while its address holds at most 20. New: `AP_CLIENTS_MAX`, `AP_CHANNELS_PER_CLIENT`, `AP_CONNECTIONS_MAX`, `AP_CONNECTIONS_PER_IP`, `AP_PING_SECONDS`.
 - A temporary refusal of a push is `503` with `Retry-After: 60`, never a 4xx.
 - The Matrix gateway accepts the addresses of Sunup channels without a VAPID key.
 - The admin's `/stats` shows Sunup counts.
@@ -33,6 +33,7 @@ What runs how often, with Sunup on (nothing runs when it is off):
 | Acknowledgements | at most one transaction a second for all devices | 0.3 ms, for one or for 20 |
 | A device reconnects | one query; the last-seen time at most every 6 hours | 0.3 ms |
 | Registrations | those that arrive together are one transaction | |
+| A new device in a full registry | no query of its own | 0.07 ms to pick a place among 500 devices |
 | Idle device | none: a ping after 240 s of silence | about 23 KB of memory (an idle `/ws` stream: 21 KB) |
 | Every 100 stored pushes, and hourly | one transaction | 0.3 ms with 5,000 stored pushes |
 | Start | two queries | 6 ms for 10,000 channels |

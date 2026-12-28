@@ -332,6 +332,38 @@ class TestRegister(ApCase):
             next(iter(self.server.devices.values())).seen -= 2 * 86400
             await newcomer.register("mine")
 
+    async def used(self, address, count):
+        """`count` devices of one address that had a push and left; their endpoints."""
+        paths = []
+        for _ in range(count):
+            device = await self.device(ip=address)
+            paths.append(await device.register())
+            await self.disconnect(device)
+            await self.accepted(paths[-1])
+        return paths
+
+    async def statuses(self, paths):
+        return sorted([(await self.push(path)).status for path in paths])
+
+    async def test_an_address_with_many_devices_has_none_held_by_its_pushes(self):
+        with patch.object(self.server, "clients_max", 25):
+            few, many = await self.used("192.0.2.2", 2), await self.used("192.0.2.1", 23)
+            newcomer = await self.device(ip="192.0.2.9")
+            await newcomer.register()
+            self.assertEqual(await self.statuses(many), [201] * 22 + [410])
+            self.assertEqual(await self.statuses(few), [201] * 2)
+
+    async def test_up_to_20_devices_of_an_address_are_held_by_their_pushes(self):
+        with patch.object(self.server, "clients_max", 20):
+            paths = await self.used("192.0.2.1", 20)
+            newcomer = await self.device(ip="192.0.2.9")
+            await newcomer.send('{"messageType":"register","channelID":"mine"}')
+            self.assertTrue(await newcomer.nothing())
+            self.server.clients_max = 21
+            paths += await self.used("192.0.2.1", 1)
+            await newcomer.register("mine")
+            self.assertEqual(await self.statuses(paths), [201] * 20 + [410])
+
     async def test_a_full_registry_never_drops_a_connected_device(self):
         with patch.object(self.server, "clients_max", 2):
             for _ in range(2):
@@ -480,6 +512,33 @@ class TestPush(ApCase):
         self.assertEqual(got, [b"1", b"2", b"3"])
 
 
+class TestAesgcm(ApCase):
+    """The older encryption keeps what is needed to decrypt in headers, which go along as with Mozilla."""
+
+    HEADERS = {"Encryption": 'salt="c2FsdA=="', "Crypto-Key": "dh=BDHkey==;p256ecdsa=BVapidKey"}
+    EXPECTED = {"encoding": "aesgcm", "encryption": "salt=c2FsdA", "crypto_key": "dh=BDHkey"}
+
+    async def test_the_headers_reach_the_device_live_and_from_the_store(self):
+        device = await self.device()
+        path = await device.register()
+        await self.accepted(path, b"x", encoding="aesgcm", headers=self.HEADERS)
+        self.assertEqual((await device.next())["headers"], self.EXPECTED)
+        await self.disconnect(device)
+        await self.accepted(path, b"y", encoding="aesgcm", headers=self.HEADERS)
+        await self.restart()
+        device = await self.device(device.uaid)
+        self.assertEqual([(await device.next())["headers"] for _ in range(2)], [self.EXPECTED] * 2)
+
+    async def test_unusable_values_are_left_out_and_aes128gcm_has_none(self):
+        device = await self.device()
+        path = await device.register()
+        await self.accepted(path, b"x", encoding="aesgcm",
+                            headers={"Encryption": "salt=" + "a" * 600, "Crypto-Key": "p256ecdsa=BVapidKey"})
+        self.assertEqual((await device.next())["headers"], {"encoding": "aesgcm"})
+        await self.accepted(path, b"x", headers=self.HEADERS)
+        self.assertEqual((await device.next())["headers"], {"encoding": "aes128gcm"})
+
+
 class TestRefusals(ApCase):
     async def asyncSetUp(self):
         await super().asyncSetUp()
@@ -603,6 +662,23 @@ class TestAccess(ApCase):
                     with self.assertRaises(WSServerHandshakeError) as error:
                         await self.connect(ip)
                     self.assertEqual(error.exception.status, 429, name)
+
+    async def test_the_subnets_of_an_ipv6_site_share_a_limit(self):
+        with patch.object(bot, "AP_CONNECTIONS_PER_IP", 2):
+            devices = [await self.device(ip=f"2001:db8:1:{i:x}::1") for i in range(10)]  # ten /64 of one /56
+            for address in ("2001:db8:1:aa::1", "2001:db8:1:ff00::1"):
+                with self.assertRaises(WSServerHandshakeError) as error:
+                    await self.connect(address)
+                self.assertEqual(error.exception.status, 429)
+            await self.device(ip="2001:db8:2::1")  # another site
+            await self.device(ip="2001:db8:2::2")
+            with self.assertRaises(WSServerHandshakeError):
+                await self.connect("2001:db8:2::3")  # one /64 still has its own limit
+            await self.disconnect(devices[0])
+            await self.device(ip="2001:db8:1:aa::1")
+        await self.stop_devices()
+        await self.until(lambda: not bot.ap_slots)
+        self.devices.clear()
 
     async def test_connection_attempts_are_counted_apart_from_the_streams(self):
         for _ in range(60):
