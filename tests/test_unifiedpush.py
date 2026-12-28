@@ -188,14 +188,14 @@ class TestLimits(UpCase):
         await self.register(TOPIC, OTHER)
         with patch.object(bot, "RATE_LIMIT_MAX", 0), patch.object(bot, "UP_RATE_PER_IP", 3):
             statuses = [(await self.post(topic)).status for topic in (TOPIC, OTHER, TOPIC, OTHER)]
-            self.assertEqual(statuses, [200, 200, 200, 429])
+            self.assertEqual(statuses, [200, 200, 200, 503])
             self.assertEqual((await self.post(TOPIC, ip="203.0.113.10")).status, 200)
 
     async def test_topic_limit(self):
         await self.register(TOPIC, OTHER)
         with patch.object(bot, "UP_TOPIC_RATE_MAX", 2):
             results = [await self.post(topic) for topic in (TOPIC, TOPIC, TOPIC, OTHER)]
-        self.assertEqual([r.status for r in results], [200, 200, 429, 200])
+        self.assertEqual([r.status for r in results], [200, 200, 503, 200])
         self.assertEqual(results[2].headers["Retry-After"], "60")
 
     async def test_four_busy_senders_leave_room_for_the_others(self):
@@ -220,7 +220,7 @@ class TestLimits(UpCase):
         await self.register(TOPIC)
         with patch.object(bot, "UP_RATE_PER_IP", 3):
             statuses = [(await self.post(TOPIC, ip=f"2001:db8:1:{n}::1")).status for n in range(5)]
-        self.assertEqual(statuses, [200, 200, 200, 429, 429])
+        self.assertEqual(statuses, [200, 200, 200, 503, 503])
 
     async def test_a_refused_body_costs_nobody_else_anything(self):
         await self.register()
@@ -235,6 +235,29 @@ class TestLimits(UpCase):
             for _ in range(5):
                 self.assertEqual((await self.post(OTHER)).status, 507)
             self.assertEqual((await self.post(TOPIC)).status, 200)
+
+    async def assertTryLater(self, response):
+        self.assertEqual((response.status, response.headers.get("Retry-After")), (503, "60"), await response.text())
+
+    async def test_a_temporary_refusal_is_never_a_4xx(self):
+        """A sender may take any 4xx as "the subscription is gone" and never push to it again."""
+        await self.register()
+        for limit in ("UP_RATE_PER_IP", "UP_TOPIC_RATE_MAX", "UP_RATE_TOTAL"):
+            with patch.object(bot, limit, 0):
+                await self.assertTryLater(await self.post(TOPIC))
+                await self.assertTryLater(await self.post(TOPIC, method="PUT"))
+        with patch.object(bot, "read_body", side_effect=asyncio.TimeoutError):
+            await self.assertTryLater(await self.post(TOPIC))
+        self.assertEqual(await self.poll(TOPIC), [])
+        totals = bot.up_counts.totals()
+        self.assertEqual((totals["limited"], totals["body"]), (6, 1))
+        self.assertEqual((await self.post(TOPIC)).status, 200)
+
+    async def test_an_ordinary_topic_keeps_429_and_408(self):
+        with patch.object(bot, "is_rate_limited", return_value=True):
+            self.assertEqual((await self.post("news")).status, 429)
+        with patch.object(bot, "read_body", side_effect=asyncio.TimeoutError):
+            self.assertEqual((await self.post("news")).status, 408)
 
     async def fill_the_registry(self):
         """2,000 made-up topics from ten addresses, as many as each may have."""

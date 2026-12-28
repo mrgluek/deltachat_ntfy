@@ -48,7 +48,7 @@ import collections
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger("ntfy_bot")
 logging.getLogger("aiohttp.websocket").setLevel(logging.ERROR)  # it logs what clients ask for
-VERSION = "2.0.0"
+VERSION = "2.0.1"
 # Attachments over 64 KB are not downloaded automatically. Not 1 byte: the core then also defers
 # every plain text message (commands, links) to a one-by-one "download later", which delays replies.
 DOWNLOAD_LIMIT = 65536
@@ -1482,7 +1482,7 @@ def _has_up_token(request) -> bool:
 
 def _refuse_push(reason, status, text):
     up_counts.add(reason)
-    log_throttled(logging.INFO, f"up-{reason}", "UnifiedPush message refused (%s): %s", status, text)
+    log_throttled(logging.INFO, f"up-{reason}", "UnifiedPush message refused (%s): %s", reason, text)
     return web.Response(status=status, text=text, headers={"Retry-After": "60"} if status == 429 else None)
 
 
@@ -1551,7 +1551,7 @@ async def _accept_push(topic, source, raw):
 async def handle_up_post(request, topic, ip):
     """A push from an app server (POST or PUT, any content type, no token: the server has none). The
     body goes to the phone unchanged; nothing is sent to Delta Chat. Costs one database transaction,
-    and a refused one none."""
+    and a refused one none. A refusal that will pass is never a 4xx."""
     source = _up_source(ip)
     refusal = _refuse_sender(source) or _refuse_topic(topic)
     if refusal is None:
@@ -1559,6 +1559,11 @@ async def handle_up_post(request, topic, ip):
     if refusal is None:
         payload, refusal = await _accept_push(topic, source, raw)
     if refusal is not None:
+        if refusal.status in (408, 429):
+            # Temporary. Some senders (chatmail/notifiers) take any 4xx, 429 included, to mean that the
+            # subscription is gone. The Matrix gateway keeps these codes: a homeserver retries after any error
+            refusal.set_status(503)
+            refusal.headers["Retry-After"] = "60"
         return refusal
     return web.json_response({key: payload[key] for key in ("id", "time", "event", "topic")})
 
