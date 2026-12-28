@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.1] - 2026-12-28
+
+### Deploy notes
+- No new settings and no database change.
+
+### Fixed
+- A UnifiedPush push that meets a temporary limit (per sending address, per topic or the shared total) is answered with `503` and `Retry-After: 60` instead of `429`, and so is a push whose body comes too slowly (before: `408`). Some app servers take any 4xx answer, `429` included, to mean that the subscription is gone, so a short limit could stop a phone's pushes until the app registered again.
+- Unchanged: `410` for an expired topic, `507` for a topic that no phone has subscribed to, `413` for a push above 4,096 bytes. The Matrix gateway still answers `429`, after which a homeserver tries again, and ordinary topics keep their answers.
+
+### Load
+- No new work: a refused push costs what it did before.
+
 ## [2.0.0] - 2026-12-25
 
 The second part of UnifiedPush: subscriptions over WebSocket and a push gateway for Matrix.

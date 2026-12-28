@@ -64,7 +64,7 @@ class TestGateway(MatrixCase):
     async def test_limits(self):
         with patch.object(bot, "UP_RATE_PER_IP", 2):
             self.assertEqual([(await self.notify()).status for _ in range(3)], [200, 200, 429])
-            self.assertEqual((await self.post(TOPIC)).status, 429)  # the same limit as for pushes to the topic
+            self.assertEqual((await self.post(TOPIC)).status, 503)  # the same limit as for pushes to the topic
         with patch.object(bot, "UP_TOPIC_RATE_MAX", 2):
             response = await self.notify(ip="203.0.113.10")
         self.assertEqual((response.status, response.headers["Retry-After"]), (429, "60"))
