@@ -529,6 +529,16 @@ class TestAesgcm(ApCase):
         device = await self.device(device.uaid)
         self.assertEqual([(await device.next())["headers"] for _ in range(2)], [self.EXPECTED] * 2)
 
+    def test_long_values_are_dropped_before_any_work_on_them(self):
+        started = time.process_time()
+        for character in ("a", "=", ",", '"'):
+            value = character * 8000  # about the longest header the web server takes
+            self.assertEqual(autopush.notification_headers("aesgcm", value, value), {"encoding": "aesgcm"})
+        self.assertLess(time.process_time() - started, 0.1)
+        at_the_limit = "a" * autopush.ENCRYPTION_HEADER_MAX
+        self.assertEqual(autopush.notification_headers("aesgcm", at_the_limit)["encryption"], at_the_limit)
+        self.assertEqual(autopush.vapid_problem("vapid " + "," * 8000, "", "x", PUBLIC), "header too long")
+
     async def test_unusable_values_are_left_out_and_aes128gcm_has_none(self):
         device = await self.device()
         path = await device.register()

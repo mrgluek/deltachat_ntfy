@@ -50,6 +50,9 @@ UNUSED_EVICT_AFTER = 3600  # one that never had a push, for this long
 # A recent push keeps a device only while its address holds at most this many: more phones than a household or
 # a small server's users behind one mobile address have, and a small part of the registry
 KEPT_PER_OWNER = 20
+# A request header above its limit is not looked at
+VAPID_HEADER_MAX = 4500  # Authorization and Crypto-Key with a signature: a JWT of 4096 and a key
+ENCRYPTION_HEADER_MAX = 512  # Encryption and Crypto-Key that go along with an aesgcm push
 DEFER_SECONDS = 1.0  # writes nobody waits for are gathered this long
 TRIM_EVERY = 100  # stored pushes between two checks of the total
 NEW_OWNERS_MAX = 10000
@@ -129,6 +132,8 @@ def _vapid_parts(authorization: str, crypto_key: str):
 
 def vapid_problem(authorization: str, crypto_key: str, key_hash: str, audience: str, now: float | None = None) -> str | None:
     """Why a push to a channel with a VAPID key must be refused, in fixed words; None if it is in order."""
+    if len(authorization) > VAPID_HEADER_MAX or len(crypto_key) > VAPID_HEADER_MAX:
+        return "header too long"
     token, key = _vapid_parts(authorization, crypto_key)
     if not token or not key:
         return "no signature"
@@ -167,16 +172,22 @@ def vapid_problem(authorization: str, crypto_key: str, key_hash: str, audience: 
 
 def notification_headers(encoding: str, encryption: str = "", crypto_key: str = "") -> dict:
     """The `headers` of a notification, as Mozilla's server sends them. aes128gcm carries everything in the body;
-    the older aesgcm needs the Encryption and Crypto-Key headers too. Of Crypto-Key the sender's VAPID key is
-    left out. A value that is not plain text, or is too long, is left out."""
+    the older aesgcm needs the Encryption and Crypto-Key headers too, without quotes and base64 padding. Of
+    Crypto-Key the sender's VAPID key is left out. A value that is too long or not plain text is left out."""
     headers = {"encoding": encoding}
-    if encoding == "aesgcm":
-        parts = (part.strip() for part in re.split(r"[;,]", crypto_key))
-        crypto_key = ";".join(part for part in parts if part and not part.startswith("p256ecdsa="))
-        for name, value in (("encryption", encryption), ("crypto_key", crypto_key)):
-            value = re.sub(r"([0-9A-Za-z_-]+)=+([,;]|$)", r"\1\2", value.replace('"', ""))  # no base64 padding
-            if re.fullmatch(r"[\x20-\x7e]{1,512}", value):
-                headers[name] = value
+    if encoding != "aesgcm":
+        return headers
+    for name, value in (("encryption", encryption), ("crypto_key", crypto_key)):
+        if len(value) > ENCRYPTION_HEADER_MAX:  # before anything is done with it
+            continue
+        pieces = re.split(r"([;,])", value.replace('"', ""))  # parts at even places, separators between them
+        if name == "crypto_key":
+            parts = (part.strip() for part in pieces[::2])
+            value = ";".join(part.rstrip("=") for part in parts if part and not part.startswith("p256ecdsa="))
+        else:
+            value = "".join(piece.rstrip("=") for piece in pieces)
+        if value and value.isascii() and value.isprintable():
+            headers[name] = value
     return headers
 
 
@@ -645,8 +656,9 @@ class Server:
         nothing keeps (it had a push, or never had one and was not seen for an hour). Those that never had a push
         go first.
 
-        Runs once for a registration that needs a place in a full registry (an address has at most `new_per_day`
-        registrations a day): two passes in memory over at most `clients_max` devices."""
+        Runs for every registration that needs a place while the registry is full. A refused one does not count
+        towards `new_per_day`, so what bounds the calls are the limits on a connection's messages and on connection
+        attempts. Each is two passes in memory over at most `clients_max` devices, about 0.07 ms for 500."""
         now = time.time()
         held = collections.Counter(d.owner for d in self.devices.values())
         idle = [d for d in self.devices.values()
