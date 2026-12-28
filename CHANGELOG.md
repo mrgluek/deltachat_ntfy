@@ -14,12 +14,12 @@ Web Push for Sunup, a UnifiedPush distributor that speaks Mozilla's Autopush pro
 - One new dependency, `cryptography` (with `cffi` and `pycparser`), installed by the image build.
 - The database gets three new tables. Rolling back to 2.0.1 keeps working and ignores them; phones with Sunup then have to be set to another push server.
 - Caddy needs no change. With nginx the WebSocket upgrade headers are needed on `/` too.
-- Switching the setting off again makes `/wpush/` answer `404`, which app servers may take as the end of the subscription.
+- Switching the setting off again while phones are registered makes `/wpush/` answer `503`, not `404`, so subscriptions survive a pause. A rollback to 2.0.1 answers `404`, which app servers may take as the end of the subscription.
 - Not tried with the Sunup app yet: what the server does follows from its source. The log shows each connection, registration, push and acknowledgement (short hashes only) to check the first real test.
 
 ### Added
 - With `AUTOPUSH_ENABLED=1`, on the same address and port as ntfy: the Autopush WebSocket on `GET /` and Web Push on `POST /wpush/v1/<token>` and `/wpush/v2/<token>`, with VAPID ([RFC 8292](https://www.rfc-editor.org/rfc/rfc8292)) for apps that give a key. See README, "Sunup".
-- Limits like those of the ntfy UnifiedPush side, with the same settings and shared counts for pushes and open connections; `UP_TOKEN` as `?auth=` in the address entered in Sunup. New: `AP_CLIENTS_MAX`, `AP_CHANNELS_PER_CLIENT`, `AP_PING_SECONDS`.
+- Limits like those of the ntfy UnifiedPush side, with the same settings and shared counts for pushes; `UP_TOKEN` as `?auth=` in the address entered in Sunup. Connected devices are counted apart from the streams. New: `AP_CLIENTS_MAX`, `AP_CHANNELS_PER_CLIENT`, `AP_CONNECTIONS_MAX`, `AP_CONNECTIONS_PER_IP`, `AP_PING_SECONDS`.
 - A temporary refusal of a push is `503` with `Retry-After: 60`, never a 4xx.
 - The Matrix gateway accepts the addresses of Sunup channels without a VAPID key.
 - The admin's `/stats` shows Sunup counts.

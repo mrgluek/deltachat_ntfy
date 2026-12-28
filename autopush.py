@@ -21,6 +21,7 @@ import json
 import logging
 import re
 import secrets
+import sqlite3
 import time
 import urllib.parse
 import uuid
@@ -44,7 +45,8 @@ OUTBOX_MAX = 200  # messages waiting to be written to one connection
 SENT_MAX = 1000  # unacknowledged pushes remembered per connection
 NOISE_MAX = 100  # messages without a use between two keepalive checks
 SEEN_SAVE_SECONDS = 6 * 3600  # "last seen" is written at most this often per device
-EVICT_AFTER = 86400  # a device not seen for this long makes room in a full registry
+EVICT_AFTER = 86400  # in a full registry a device that had a push is kept for this long after it was seen
+UNUSED_EVICT_AFTER = 3600  # one that never had a push, for this long
 DEFER_SECONDS = 1.0  # writes nobody waits for are gathered this long
 TRIM_EVERY = 100  # stored pushes between two checks of the total
 NEW_OWNERS_MAX = 10000
@@ -52,6 +54,11 @@ NEW_OWNERS_MAX = 10000
 
 def digest(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8", "replace")).hexdigest()
+
+
+def _usable_channel(value) -> bool:
+    """A channel id is stored and logged: only what Sunup sends (a UUID, or a word) is taken."""
+    return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", value) is not None
 
 
 def _tag(kind: str, hashed: str) -> str:
@@ -143,7 +150,7 @@ def vapid_problem(authorization: str, crypto_key: str, key_hash: str, audience: 
         return "bad signature"
     except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
         return "bad token"
-    if not isinstance(aud, str) or origin(aud) != audience:
+    if audience is None or not isinstance(aud, str) or origin(aud) != audience:
         return "wrong audience"
     now = time.time() if now is None else now
     if type(expires) not in (int, float) or not now - 60 <= expires:
@@ -210,13 +217,8 @@ class Lane:
                         async with asyncio.timeout(DEFER_SECONDS):
                             await self.wake.wait()
                 jobs, self.jobs, self.urgent = self.jobs, [], False
-                results, failure = [None] * len(jobs), None
-                try:
-                    results = await loop.run_in_executor(None, database.ap_transaction, [job[0] for job in jobs])
-                except Exception as error:
-                    failure = error
-                    logger.error("Web Push: database write failed (%s)", type(error).__name__)
-                for (_, done), result in zip(jobs, results):
+                outcomes = await self._write(loop, [job[0] for job in jobs])
+                for (_, done), (result, failure) in zip(jobs, outcomes):
                     if done is not None:
                         try:
                             done(result, failure)
@@ -224,6 +226,22 @@ class Lane:
                             logger.error("Web Push: error after a database write (%s)", type(error).__name__)
         finally:
             self.task = None
+
+    async def _write(self, loop, operations) -> list:
+        """(result, error) of each operation. All in one transaction; if that fails because of one of them,
+        each in its own, so that it does not take the others with it."""
+        try:
+            results = await loop.run_in_executor(None, database.ap_transaction, operations)
+            return [(result, None) for result in results]
+        except Exception as error:
+            logger.error("Web Push: database write failed (%s)", type(error).__name__)
+            # An OperationalError (disk, lock) is none of the operations' doing, and would only be waited for again
+            if not isinstance(error, sqlite3.OperationalError):
+                try:
+                    return await loop.run_in_executor(None, database.ap_each, operations)
+                except Exception as again:
+                    error = again
+            return [(None, error)] * len(operations)
 
 
 def _op(function, *args):
@@ -601,28 +619,33 @@ class Server:
                      ", more follow" if connection.catching_up else "")
 
     def _victim(self, owner):
-        """The device that makes room for a new one of `owner`, never a connected one: of the owner that holds
-        the most, while that is more than `owner` would then have; else one not seen for a day; else None.
-        Those that never had a push go first. One pass over the registry."""
-        idle = [d for d in self.devices.values() if d.connection is None]
+        """The device that makes room for a new one of `owner`, or None. Never a connected one, nor one that had
+        a push and was seen within a day: strangers cannot push a phone in use out. Of the rest: one of the
+        owner that holds the most, while that is more than `owner` would then have; else one that nothing keeps
+        (it had a push, or never had one and was not seen for an hour). Those that never had a push go first.
+        One pass over the registry."""
+        now = time.time()
+        idle = [d for d in self.devices.values()
+                if d.connection is None and not (d.pushed and d.seen >= now - EVICT_AFTER)]
         if not idle:
             return None
         held = collections.Counter(d.owner for d in self.devices.values())
         heaviest = max(idle, key=lambda d: (held[d.owner], not d.pushed, -d.seen))
         if held[heaviest.owner] > held[owner] + 1:
             return heaviest
-        stale = [d for d in idle if d.seen < time.time() - EVICT_AFTER]
+        stale = [d for d in idle if d.pushed or d.seen < now - UNUSED_EVICT_AFTER]
         return min(stale, key=lambda d: (d.pushed, d.seen)) if stale else None
 
-    def _admit(self, device, owner) -> str | None:
-        """Room for one new channel, counted against the address; or why there is none."""
-        if len(device.channels) >= self.channels_max:
+    def _admit(self, device, owner, new: bool) -> str | None:
+        """Room for a registration, counted against the address whether the channel is new or registered again
+        (each is a write); or why there is none."""
+        if new and len(device.channels) >= self.channels_max:
             return "channels per device"
         today = int(time.time() // 86400)
         day, used = self.new_by_owner.get(owner, (today, 0))
         used = used if day == today else 0
         if used >= self.new_per_day:
-            return "new channels per address today"
+            return "registrations per address today"
         if device.hash not in self.devices and len(self.devices) >= self.clients_max:
             victim = self._victim(owner)
             if victim is None:
@@ -639,7 +662,7 @@ class Server:
         connection.changes += 1
         device = connection.device
         channel_id, key = message.get("channelID"), message.get("key")
-        if not isinstance(channel_id, str) or not 0 < len(channel_id) <= 64:
+        if not _usable_channel(channel_id):
             connection.noise += 1
             self.log("%s register without a usable channelID, ignored", connection.name)
             return
@@ -652,13 +675,12 @@ class Server:
                 self.log("%s register %s not answered: unusable VAPID key", connection.name, channel_tag)
                 return
             key_hash = hashlib.sha256(raw).hexdigest()
-        if channel_id not in device.channels:
-            refused = self._admit(device, connection.owner)
-            if refused is not None:
-                self.counts.add("unregistered")
-                self.log("%s register %s not answered: limit on %s", connection.name, channel_tag, refused,
-                         level=logging.WARNING)
-                return
+        refused = self._admit(device, connection.owner, channel_id not in device.channels)
+        if refused is not None:
+            self.counts.add("unregistered")
+            self.log("%s register %s not answered: limit on %s", connection.name, channel_tag, refused,
+                     level=logging.WARNING)
+            return
         self.devices[device.hash] = device
         token = secrets.token_urlsafe(32)
         token_hash = digest(token)
@@ -681,7 +703,7 @@ class Server:
         connection.changes += 1
         device = connection.device
         channel_id = message.get("channelID")
-        if not isinstance(channel_id, str) or not 0 < len(channel_id) <= 64:
+        if not _usable_channel(channel_id):
             connection.noise += 1
             return
 

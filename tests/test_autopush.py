@@ -11,6 +11,7 @@ import uuid
 from unittest.mock import MagicMock, patch
 
 from aiohttp import WSMsgType, WSServerHandshakeError
+from aiohttp.test_utils import TestClient, TestServer
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
@@ -209,7 +210,7 @@ class TestHello(ApCase):
     async def test_a_connection_without_hello_is_dropped(self):
         with patch.object(autopush, "HELLO_TIMEOUT", 0.1):
             self.assertTrue(await (await self.connect()).closed())
-        await self.until(lambda: not bot._stream_total)
+        await self.until(lambda: not bot.ap_slots)
 
     async def test_the_database_holds_neither_the_id_nor_the_address(self):
         device = await self.device()
@@ -293,6 +294,43 @@ class TestRegister(ApCase):
             self.assertEqual(len(self.server.devices), 3)
             await self.server.lane.flush()
             self.assertEqual(len(self.rows("SELECT * FROM ap_clients")), 3)
+
+    async def test_registering_a_channel_again_counts_for_the_day(self):
+        with patch.object(self.server, "new_per_day", 2):
+            device = await self.device()
+            old, new = await device.register("app"), await device.register("app")
+            await device.send('{"messageType":"register","channelID":"app"}')
+            self.assertTrue(await device.nothing())
+        self.assertEqual([(await self.push(path)).status for path in (old, new)], [410, 201])
+
+    async def test_devices_that_never_had_a_push_make_room_after_an_hour(self):
+        with patch.object(self.server, "clients_max", 2):
+            for address in ("192.0.2.1", "192.0.2.2"):
+                device = await self.device(ip=address)
+                await device.register()
+                await self.disconnect(device)
+            newcomer = await self.device(ip="192.0.2.9")
+            await newcomer.send('{"messageType":"register","channelID":"mine"}')
+            self.assertTrue(await newcomer.nothing())  # they have only just left
+            for device in self.server.devices.values():
+                device.seen -= 2 * 3600
+            await newcomer.register("mine")
+            self.assertEqual(len(self.server.devices), 2)
+
+    async def test_a_phone_in_use_is_not_pushed_out(self):
+        with patch.object(self.server, "clients_max", 2):
+            paths = []
+            for _ in range(2):
+                device = await self.device(ip="192.0.2.1")  # one address with both, for example a mobile network
+                paths.append(await device.register())
+                await self.disconnect(device)
+                await self.accepted(paths[-1])
+            newcomer = await self.device(ip="192.0.2.9")
+            await newcomer.send('{"messageType":"register","channelID":"mine"}')
+            self.assertTrue(await newcomer.nothing())
+            self.assertEqual([(await self.push(path)).status for path in paths], [201, 201])
+            next(iter(self.server.devices.values())).seen -= 2 * 86400
+            await newcomer.register("mine")
 
     async def test_a_full_registry_never_drops_a_connected_device(self):
         with patch.object(self.server, "clients_max", 2):
@@ -541,7 +579,7 @@ class TestAccess(ApCase):
     async def refused(self, path="/", **options):
         with self.assertRaises(WSServerHandshakeError) as error:
             await self.client.ws_connect(path, **options)
-        self.assertEqual((bot._stream_total, self.server.connections), (0, set()))
+        self.assertEqual((dict(getattr(bot, "ap_slots", {})), self.server.connections), ({}, set()))
         return error.exception.status
 
     async def test_the_home_page_is_still_there(self):
@@ -555,14 +593,26 @@ class TestAccess(ApCase):
             path = await device.register()
             await self.accepted(path)  # app servers need no token
 
-    async def test_open_connections_are_counted_with_the_streams(self):
-        with patch.object(bot, "MAX_STREAMS_PER_IP", 2):
-            await self.stream("news")
+    async def test_neither_streams_nor_devices_use_up_the_others_room(self):
+        with patch.object(bot, "MAX_STREAMS_PER_IP", 1), patch.object(bot, "MAX_STREAMS_TOTAL", 1):
             await self.device()
-            with self.assertRaises(WSServerHandshakeError) as error:
-                await self.connect()
-            self.assertEqual(error.exception.status, 429)
-            self.assertEqual((await self.client.get("/news/json", headers={"X-Forwarded-For": PHONE})).status, 429)
+            await self.stream("news", ip=PHONE)  # the same address, the only stream there is room for
+            await self.device()  # and a device although the streams are full
+            for name, ip in (("AP_CONNECTIONS_PER_IP", PHONE), ("AP_CONNECTIONS_MAX", "192.0.2.50")):
+                with patch.object(bot, name, 2, create=True):
+                    with self.assertRaises(WSServerHandshakeError) as error:
+                        await self.connect(ip)
+                    self.assertEqual(error.exception.status, 429, name)
+
+    async def test_connection_attempts_are_counted_apart_from_the_streams(self):
+        for _ in range(60):
+            bot._hit(f"json_stream:{PHONE}", 60)
+        await self.device()
+        for _ in range(60):
+            bot._hit("autopush:192.0.2.60", 60)
+        with self.assertRaises(WSServerHandshakeError):
+            await self.connect("192.0.2.60")
+        await self.stream("news", ip="192.0.2.60")
 
     async def test_connection_attempts_are_limited(self):
         with patch.object(bot, "check_rate_limit", return_value=False):
@@ -574,7 +624,7 @@ class TestAccess(ApCase):
         second = await self.device(first.uaid, ip="198.51.100.8")
         self.assertTrue(await first.closed())
         await self.until(lambda: len(self.server.connections) == 1)
-        self.assertEqual((bot._stream_total, bot._stream_counts), (1, {"198.51.100.8": 1}))
+        self.assertEqual(dict(bot.ap_slots), {None: 1, "198.51.100.8": 1})
         path = await second.register()
         await self.accepted(path)
         self.assertEqual((await second.next())["messageType"], "notification")
@@ -613,7 +663,7 @@ class TestConnection(ApCase):
         device = await self.device(autoping=False)
         self.assertEqual((await device.ws.receive(timeout=2)).type, WSMsgType.PING)
         self.assertTrue(await device.closed())
-        await self.until(lambda: not self.server.connections and not bot._stream_total)
+        await self.until(lambda: not self.server.connections and not bot.ap_slots)
 
     async def test_a_device_that_answers_stays(self):
         device = await self.device(autoping=False)
@@ -717,6 +767,124 @@ class TestSwitchedOff(ApCase):
 
     async def stop_devices(self):
         pass
+
+
+class TestBadInput(ApCase):
+    async def test_only_plain_channel_ids_are_taken(self):
+        device = await self.device()
+        for value in (r'"\ud800"', r'"a\u0000"', '"a b"', '"\u00e9"', '"%s"' % ("x" * 65), '""', "5", '["a"]'):
+            await device.send('{"messageType":"register","channelID":%s}' % value)
+            self.assertTrue(await device.nothing(), value)
+            self.assertEqual((self.server.channels, self.server.devices), ({}, {}), value)
+            await device.send('{"messageType":"unregister","channelID":%s}' % value)
+            self.assertTrue(await device.nothing(), value)
+
+    async def test_a_bad_registration_does_not_fail_the_pushes_of_others(self):
+        victim = await self.device()
+        path = await victim.register()
+        attacker = await self.device(ip="192.0.2.66")
+        self.server.lane.submit(lambda conn: time.sleep(0.3))  # what follows goes into one transaction
+        await attacker.send(r'{"messageType":"register","channelID":"\ud800"}')
+        await asyncio.sleep(0.05)
+        await self.accepted(path)
+
+    async def test_an_operation_that_cannot_be_written_fails_alone(self):
+        outcomes = []
+
+        def bad(conn):
+            conn.execute("INSERT INTO config VALUES ('half', 'done')")
+            "\ud800".encode()
+
+        for operation in (lambda c: c.execute("INSERT INTO config VALUES ('first', '1')"), bad,
+                          lambda c: c.execute("INSERT INTO config VALUES ('last', '1')")):
+            self.server.lane.submit(operation, lambda result, error: outcomes.append(type(error).__name__))
+        await self.server.lane.flush()
+        self.assertEqual(outcomes, ["NoneType", "UnicodeEncodeError", "NoneType"])
+        self.assertEqual(self.rows("SELECT key FROM config WHERE key IN ('first', 'half', 'last') ORDER BY key"),
+                         [("first",), ("last",)])
+
+    async def test_a_failing_disk_is_not_tried_once_per_operation(self):
+        outcomes = []
+
+        def locked(conn):
+            raise sqlite3.OperationalError("database is locked")
+
+        with patch.object(database, "ap_each", create=True, side_effect=AssertionError("tried one by one")):
+            for operation in (locked, lambda conn: None):
+                self.server.lane.submit(operation, lambda result, error: outcomes.append(type(error).__name__))
+            await self.server.lane.flush()
+        self.assertEqual(outcomes, ["OperationalError", "OperationalError"])
+
+
+class TestUnusableAddress(ApCase):
+    async def test_no_signature_passes_and_the_refusal_is_not_for_good(self):
+        vapid = Vapid()
+        path = await (await self.device()).register(key=vapid.public)
+        database.set_config("bot_url", "https://push.example.org:99999")
+        bot._public_url_cache = (0.0, None)
+        response = await self.push(path, headers=vapid.header(aud="nonsense"))
+        self.assertEqual((response.status, response.headers.get("Retry-After")), (503, "60"))
+        with self.assertRaises(WSServerHandshakeError) as error:
+            await self.connect()
+        self.assertEqual(error.exception.status, 503)
+        stored = autopush.hashlib.sha256(autopush.vapid_key(vapid.public)).hexdigest()
+        header = vapid.header(aud="nonsense")["Authorization"]
+        self.assertIsNotNone(autopush.vapid_problem(header, "", stored, None))
+
+
+class TestSwitchedOffWithRegistrations(ApCase):
+    async def switch(self, on):
+        """A restart with the setting changed."""
+        await self.stop_devices()
+        self.devices.clear()
+        self.start(patch.object(bot, "AUTOPUSH_ENABLED", on))
+        self.forget()
+        bot.load_autopush()
+        self.client = TestClient(TestServer(bot.build_app()))
+        await self.client.start_server()
+        self.addAsyncCleanup(self.client.close)
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.addCleanup(setattr, bot, "ap_parked", False)
+        self.phone = await self.device()
+        self.path = await self.phone.register()
+
+    async def notify(self, pushkey):
+        body = {"notification": {"devices": [{"pushkey": pushkey}]}}
+        response = await self.client.post("/_matrix/push/v1/notify", data=json.dumps(body).encode(),
+                                          headers={"X-Forwarded-For": SENDER})
+        return response.status, (await response.json() if response.status == 200 else None)
+
+    async def test_pushes_are_refused_for_now(self):
+        await self.switch(False)
+        for path in (self.path, "/wpush/v1/unknown", "/wpush/v2/unknown"):
+            response = await self.push(path)
+            self.assertEqual((response.status, response.headers.get("Retry-After")), (503, "3600"), path)
+        response = await self.client.get("/", headers={"Upgrade": "websocket", "Connection": "Upgrade"})
+        self.assertIn("<html>", await response.text())
+
+    async def test_the_gateway_does_not_reject_the_addresses(self):
+        await self.switch(False)
+        self.assertEqual(await self.notify(PUBLIC + self.path), (503, None))
+        self.assertEqual((await self.client.get("/_matrix/push/v1/notify")).status, 404)
+        self.assertEqual((await self.notify(PUBLIC + "/upAbCd1234EfGh?up=1"))[0], 404)
+        with patch.object(bot, "UNIFIEDPUSH_ENABLED", True):
+            self.assertEqual(await self.notify(PUBLIC + self.path), (503, None))
+            self.assertEqual((await self.notify(PUBLIC + "/upAbCd1234EfGh?up=1"))[0], 507)
+
+    async def test_switched_on_again_the_addresses_work(self):
+        await self.switch(False)
+        await self.switch(True)
+        self.server = bot.ap_server
+        await self.accepted(self.path)
+
+    async def test_without_registrations_it_is_as_before(self):
+        channel = next(iter(self.server.channels.values())).id
+        await self.phone.send(json.dumps({"messageType": "unregister", "channelID": channel}))
+        await self.phone.next()
+        await self.switch(False)
+        self.assertEqual((await self.push(self.path)).status, 404)
 
 
 class TestPrivacy(ApCase):

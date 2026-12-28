@@ -127,6 +127,9 @@ UP_MAX_BYTES = 4096  # one push (the UnifiedPush limit)
 AUTOPUSH_ENABLED = os.getenv("AUTOPUSH_ENABLED", "").lower() in ("1", "true", "yes")
 AP_CLIENTS_MAX = _env_int("AP_CLIENTS_MAX", 500)  # registered devices
 AP_CHANNELS_PER_CLIENT = _env_int("AP_CHANNELS_PER_CLIENT", 100)  # apps on one device
+# Open connections of Sunup devices, counted apart from the streams: neither can use up the other's
+AP_CONNECTIONS_MAX = _env_int("AP_CONNECTIONS_MAX", 500)
+AP_CONNECTIONS_PER_IP = _env_int("AP_CONNECTIONS_PER_IP", 10)
 # A device silent this long gets a ping. Capped: a device's own pings count towards a limit per interval
 AP_PING_SECONDS = min(3600, max(30, _env_int("AP_PING_SECONDS", 240)))
 
@@ -1669,9 +1672,11 @@ async def handle_matrix_gateway(request):
     """GET: tells an app that this server is a Matrix push gateway. POST: a notification from a homeserver;
     the whole body is the push. `rejected` makes the homeserver delete the pusher, so it is used only for a
     pushkey that will never work here; other failures are status codes, after which it tries again."""
-    if not (UNIFIEDPUSH_ENABLED or ap_server):
+    if not (UNIFIEDPUSH_ENABLED or ap_server or ap_parked):
         return web.Response(status=404)
     if request.method != "POST":
+        if not (UNIFIEDPUSH_ENABLED or ap_server):
+            return web.Response(status=404)
         if not check_rate_limit(request, bucket="web_view", max_requests=120, window_seconds=60):
             return web.Response(status=429, headers={"Retry-After": "60"})
         return web.json_response({"unifiedpush": {"gateway": "matrix"}})
@@ -1689,8 +1694,10 @@ async def handle_matrix_gateway(request):
     if public_url is None:
         log_throttled(logging.WARNING, "matrix-url", "Matrix push refused: set the bot's public address with /url")
         return web.Response(status=503, text="The public address of this server is not set")
-    token = webpush_token_of_pushkey(pushkey, public_url) if ap_server else None
+    token = webpush_token_of_pushkey(pushkey, public_url) if ap_server or ap_parked else None
     if token is not None:
+        if ap_parked:  # never `rejected`: the homeserver tries again
+            return web.Response(status=503, text="Web Push is switched off for now", headers={"Retry-After": "3600"})
         return await _matrix_to_webpush(token, pushkey, source, raw)
     if not UNIFIEDPUSH_ENABLED:
         return web.Response(status=404)
@@ -1733,13 +1740,19 @@ def up_status():
 
 ap_server = None  # an autopush.Server when AUTOPUSH_ENABLED, made by the web server's thread
 ap_counts = DayCounter()
+ap_parked = False  # switched off while devices are registered: their pushes are refused for now, not for good
+ap_slots = collections.Counter()  # client address -> open Sunup connections; None: all. Event loop only.
 
 
 def load_autopush():
     """At start: the registered devices and channels. Runs on the web server's event loop."""
-    global ap_server, ap_counts
-    ap_server = None
+    global ap_server, ap_counts, ap_parked
+    ap_server, ap_parked = None, False
+    ap_slots.clear()
     if not AUTOPUSH_ENABLED:
+        ap_parked = database.ap_registered()
+        if ap_parked:
+            logger.warning("Web Push for Sunup is off but has registrations: /wpush/ answers 503, not 404")
         return
     _load_owner_key()
     ap_counts = DayCounter()
@@ -1783,12 +1796,12 @@ async def handle_autopush_socket(request):
         ap_server.log("connection refused (%d): %s", status, why)
         return web.Response(status=status, text=why, headers={"Retry-After": retry} if retry else None)
 
-    if not check_rate_limit(request, bucket="json_stream", max_requests=60):
+    if not check_rate_limit(request, bucket="autopush", max_requests=60):
         return refused(429, "Too many connections", "60")
     if UP_TOKEN and not _has_up_token(request):
         return refused(401, "This server needs its token: add ?auth=<token> to its address")
     url = await _public_url()
-    if url is None:
+    if url is None or autopush.origin(url) is None:
         log_throttled(logging.WARNING, "autopush-url", "Sunup refused: set the bot's public address with /url")
         return refused(503, "The public address of this server is not set", "60")
     socket = web.WebSocketResponse(autoping=False, compress=False, max_msg_size=autopush.MAX_INCOMING_BYTES,
@@ -1796,13 +1809,18 @@ async def handle_autopush_socket(request):
     if not socket.can_prepare(request):
         return refused(400, "Not a WebSocket request")
     ip = _ip_bucket(get_client_ip(request))
-    if not _take_stream_slot(ip):
+    if ap_slots[None] >= AP_CONNECTIONS_MAX or ap_slots[ip] >= AP_CONNECTIONS_PER_IP:
         return refused(429, "Too many open connections", "30")
-    held = [ip]
+    ap_slots[ip] += 1
+    ap_slots[None] += 1
+    held = [ip, None]
 
-    def release():
-        if held:
-            _free_stream_slot(held.pop())
+    def release():  # once, whether the connection ends or a newer one of the device replaces it
+        while held:
+            key = held.pop()
+            ap_slots[key] -= 1
+            if ap_slots[key] <= 0:
+                del ap_slots[key]
     try:
         await ap_server.serve(request, socket, owner=_up_owner(ip), url=url.rstrip("/"), release=release)
     finally:
@@ -1814,6 +1832,15 @@ def _refuse_webpush(reason, status, text):
     ap_counts.add(reason)
     log_throttled(logging.INFO, f"ap-{reason}", "Web Push message refused (%s, %s): %s", status, reason, text)
     return web.Response(status=status, text=text, headers={"Retry-After": "60"} if status in (429, 503) else None)
+
+
+async def handle_webpush_off(request):
+    """/wpush/ while Web Push is switched off and devices are registered: a 404 would tell app servers that the
+    subscriptions are gone."""
+    log_throttled(logging.INFO, "ap-off", "Web Push message refused (503): switched off", every=3600)
+    response = web.Response(status=503, text="Web Push is switched off for now", headers={"Retry-After": "3600"})
+    response.force_close()  # the body is not read
+    return response
 
 
 async def handle_webpush_post(request):
@@ -1851,10 +1878,11 @@ async def handle_webpush_post(request):
         return _refuse_webpush("invalid", 400, "Invalid Topic header")
     authorization = request.headers.get("Authorization", "")
     if channel.key_hash is not None:
-        if url is None:
-            return _refuse_webpush("signature", 503, "The public address of this server is not set")
+        audience = autopush.origin(url) if url else None
+        if audience is None:  # this server's fault, so not for good
+            return _refuse_webpush("signature", 503, "The public address of this server is not set or not usable")
         problem = autopush.vapid_problem(authorization, request.headers.get("Crypto-Key", ""), channel.key_hash,
-                                         autopush.origin(url))
+                                         audience)
         if problem is not None:
             ap_server.log("push for %s refused: VAPID, %s", "channel#" + autopush.digest(channel.id)[:8], problem)
             return _refuse_webpush("signature", 401, f"VAPID: {problem}")
@@ -3208,6 +3236,7 @@ async def serve_subscription(request, channel):
     """GET /<topic>[,<topic>...]/json or /ws. A stream first joins the listeners and then reads the
     history, so nothing published in between is lost; what is in both is sent once. Refusals come before
     the response starts: the ntfy app reconnects at once after a clean close."""
+    global _stream_total
     if not check_rate_limit(request, bucket="json_stream", max_requests=60):
         return web.Response(status=429, headers={"Retry-After": "60"})
     requested = request.match_info.get('topic')
@@ -3225,8 +3254,12 @@ async def serve_subscription(request, channel):
     loop = asyncio.get_running_loop()
     stream = None
     unsent = 0
-    if not poll and not _take_stream_slot(ip):
-        return web.Response(status=429, headers={"Retry-After": "30"})
+    if not poll:
+        with _stream_lock:
+            if _stream_total >= MAX_STREAMS_TOTAL or _stream_counts.get(ip, 0) >= MAX_STREAMS_PER_IP:
+                return web.Response(status=429, headers={"Retry-After": "30"})
+            _stream_total += 1
+            _stream_counts[ip] = _stream_counts.get(ip, 0) + 1
     try:
         if not poll:
             stream = Stream(ip)
@@ -3302,28 +3335,12 @@ async def serve_subscription(request, channel):
                     listeners.pop(topic, None)
             _touch_up_topics(up_topics)
         if not poll:
-            _free_stream_slot(ip)
+            with _stream_lock:
+                _stream_total -= 1
+                _stream_counts[ip] -= 1
+                if not _stream_counts[ip]:
+                    del _stream_counts[ip]
     return channel.response
-
-
-def _take_stream_slot(ip) -> bool:
-    """One of the open connections (streams and Sunup devices together), if the limits allow it."""
-    global _stream_total
-    with _stream_lock:
-        if _stream_total >= MAX_STREAMS_TOTAL or _stream_counts.get(ip, 0) >= MAX_STREAMS_PER_IP:
-            return False
-        _stream_total += 1
-        _stream_counts[ip] = _stream_counts.get(ip, 0) + 1
-    return True
-
-
-def _free_stream_slot(ip):
-    global _stream_total
-    with _stream_lock:
-        _stream_total -= 1
-        _stream_counts[ip] -= 1
-        if not _stream_counts[ip]:
-            del _stream_counts[ip]
 
 
 def _count_unsent(ip, size):
@@ -3375,9 +3392,10 @@ def build_app():
     ]:
         app.router.add_get(f'/{static_file}', handle_static)
 
-    if AUTOPUSH_ENABLED:
-        app.router.add_post('/wpush/v1/{token}', handle_webpush_post)
-        app.router.add_post('/wpush/v2/{token}', handle_webpush_post)
+    if AUTOPUSH_ENABLED or ap_parked:
+        handler = handle_webpush_post if AUTOPUSH_ENABLED else handle_webpush_off
+        app.router.add_post('/wpush/v1/{token}', handler)
+        app.router.add_post('/wpush/v2/{token}', handler)
     app.router.add_post('/', handle_ntfy_post)
     app.router.add_post('/{topic}', handle_ntfy_post)
     app.router.add_put('/', handle_ntfy_post)

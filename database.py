@@ -733,6 +733,34 @@ def ap_transaction(operations) -> list:
         finally:
             conn.close()
 
+def ap_each(operations) -> list:
+    """Like ap_transaction, but each operation in its own transaction: (result, None) or (None, error) for each."""
+    with _lock:
+        conn = _connect()
+        try:
+            outcomes = []
+            for operation in operations:
+                try:
+                    result = operation(conn)
+                    conn.commit()
+                except Exception as error:
+                    conn.rollback()
+                    outcomes.append((None, error))
+                else:
+                    outcomes.append((result, None))
+            return outcomes
+        finally:
+            conn.close()
+
+def ap_registered() -> bool:
+    """Whether any channel is stored (asked at start when Web Push is switched off)."""
+    with _lock:
+        conn = _connect()
+        try:
+            return bool(conn.execute("SELECT EXISTS(SELECT 1 FROM ap_channels)").fetchone()[0])
+        finally:
+            conn.close()
+
 def ap_load() -> tuple[list, list]:
     """Once at start: (devices as (uaid hash, last seen, owner, pushed),
     channels as (token hash, uaid hash, channel id, key hash))."""
