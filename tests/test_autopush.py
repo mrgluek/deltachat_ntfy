@@ -652,7 +652,7 @@ class TestAccess(ApCase):
         return error.exception.status
 
     async def test_the_home_page_is_still_there(self):
-        self.assertIn("<html>", await (await self.client.get("/")).text())
+        self.assertIn("<html", await (await self.client.get("/")).text())
 
     async def test_the_token_goes_into_the_address(self):
         with patch.object(bot, "UP_TOKEN", "secret"):
@@ -847,7 +847,7 @@ class TestSwitchedOff(ApCase):
     async def test_nothing_of_it_is_there(self):
         self.assertIsNone(self.server)
         response = await self.client.get("/", headers={"Upgrade": "websocket", "Connection": "Upgrade"})
-        self.assertIn("<html>", await response.text())
+        self.assertIn("<html", await response.text())
         self.assertEqual((await self.push("/wpush/v1/x")).status, 404)
         self.assertEqual((await self.client.get("/_matrix/push/v1/notify")).status, 404)
 
@@ -948,7 +948,7 @@ class TestSwitchedOffWithRegistrations(ApCase):
             response = await self.push(path)
             self.assertEqual((response.status, response.headers.get("Retry-After")), (503, "3600"), path)
         response = await self.client.get("/", headers={"Upgrade": "websocket", "Connection": "Upgrade"})
-        self.assertIn("<html>", await response.text())
+        self.assertIn("<html", await response.text())
 
     async def test_the_gateway_does_not_reject_the_addresses(self):
         await self.switch(False)
